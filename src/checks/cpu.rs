@@ -420,7 +420,7 @@ impl Check for CpuCores {
             });
             speeds.push((cpu.clone(), rounds[0].load(Ordering::Relaxed) as f64 / time.as_secs_f64()));
         }
-        out.coverage = Some(format!("{} of {} cores, {} s each", speeds.len(), first.len(), time.as_secs()));
+        out.coverage = Some(format!("{} of {} cores for {} s each", speeds.len(), first.len(), time.as_secs()));
         wrong.explain(&cpus, out);
         for (core, speed, usual) in slow_cores(&speeds) {
             out.add(
@@ -446,7 +446,7 @@ impl Check for CpuCores {
             );
         }
         if wrong.total() == 0 && lost == 0 && !ctx.cancelled() {
-            out.add(Status::Pass, format!("All {} cores passed on their own", first.len()), "");
+            out.add(Status::Pass, format!("{} passed on its own", plural(first.len(), "core", "cores, each")), "");
         }
         Ok(())
     }

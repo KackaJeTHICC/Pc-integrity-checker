@@ -387,11 +387,21 @@ fn transfers(gpu: &Gpu, out: &mut Outcome) -> anyhow::Result<()> {
         gpu.wait()?;
         up.get_mapped_range_mut(..).map_err(|e| anyhow!("{e}"))?.slice(..).copy_from_slice(bytemuck::cast_slice(&data));
         up.unmap();
+        // One copy first. Only GPUs that finish it quickly get the longer burst
+        // needed for a fair speed reading; slow ones would run into the limit.
         let copy = |from: &Buffer, to: &Buffer| -> anyhow::Result<f64> {
-            let begin = Instant::now();
-            gpu.submit(|e| (0..8).for_each(|_| e.copy_buffer_to_buffer(from, 0, to, 0, SIZE)));
-            gpu.wait()?;
-            Ok((SIZE * 8) as f64 / begin.elapsed().as_secs_f64())
+            let mut speed = 0.0;
+            for times in [1, 8] {
+                let begin = Instant::now();
+                gpu.submit(|e| (0..times).for_each(|_| e.copy_buffer_to_buffer(from, 0, to, 0, SIZE)));
+                gpu.wait()?;
+                let took = begin.elapsed();
+                speed = (SIZE * times) as f64 / took.as_secs_f64();
+                if took > Duration::from_millis(500) {
+                    break;
+                }
+            }
+            Ok(speed)
         };
         best_up = best_up.max(copy(&up, &card)?);
         // Links drop to a low speed when idle, so look right after the traffic.

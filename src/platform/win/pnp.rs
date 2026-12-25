@@ -75,7 +75,7 @@ fn list(bus: Option<&str>) -> Vec<Device> {
         let mut len = 0;
         let _ = unsafe { SetupDiGetDeviceInstanceIdW(set.0, &d, Some(&mut id), Some(&mut len)) };
         let id = String::from_utf16_lossy(&id[..(len as usize).saturating_sub(1).min(511)]);
-        let name = [DEVPKEY_NAME, DEVPKEY_Device_DeviceDesc].into_iter().map(|k| set.text(&d, k)).find(|n| !n.is_empty()).unwrap_or_else(|| id.clone());
+        let name = [DEVPKEY_NAME, DEVPKEY_Device_DeviceDesc].into_iter().map(|k| set.text(&d, k)).find(|n| !n.is_empty()).unwrap_or_else(|| "Unknown device".into());
         let date = set.raw(&d, DEVPKEY_Device_DriverDate).and_then(|b| {
             let ticks = u64::from_le_bytes(b.get(..8)?.try_into().ok()?);
             // 100 ns steps since 1601 to seconds since 1970.

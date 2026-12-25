@@ -513,7 +513,7 @@ impl Check for FreeSpaceTest {
             let keep = (v.total / 20).max(5 << 30);
             let size = (gb << 30).min(v.free.saturating_sub(keep)) / BLOCK * BLOCK;
             if size < 256 << 20 {
-                out.add(Status::Skipped, format!("{}: not enough free space", v.label), "");
+                out.add(Status::Skipped, format!("Not enough free space on {}", v.label), "");
                 continue;
             }
             let begin = Instant::now();
@@ -522,7 +522,7 @@ impl Check for FreeSpaceTest {
                     &dir.0,
                     size,
                     &|| ctx.cancelled(),
-                    &|f, what| ctx.progress((n as f64 + f) / volumes.len() as f64, format!("{}: {what} {}", v.label, bytes(size))),
+                    &|f, what| ctx.progress((n as f64 + f) / volumes.len() as f64, format!("{} {what} {}", v.label, bytes(size))),
                     &|_| {},
                 )
             });
@@ -533,7 +533,7 @@ impl Check for FreeSpaceTest {
                     continue;
                 }
             };
-            covered.push(format!("{}: {}", v.label, bytes(r.verified)));
+            covered.push(format!("{} {}", v.label, bytes(r.verified)));
             out.fact(&v.label, format!("{} written and read back in {}", bytes(r.verified), duration(begin.elapsed().as_secs_f64())));
             if !r.wrong.is_empty() {
                 out.advise(
@@ -547,7 +547,7 @@ impl Check for FreeSpaceTest {
                 out.advise(Status::Fail, format!("{} failed while being written or read", v.label), r.errors.iter().take(10).cloned().collect::<Vec<_>>().join("\n"), "Back up this drive.");
             }
             if r.wrong.is_empty() && r.errors.is_empty() && !ctx.cancelled() {
-                out.add(Status::Pass, format!("{}: {} written, read back and identical", v.label, bytes(r.verified)), "");
+                out.add(Status::Pass, format!("{} {} written, read back and identical", v.label, bytes(r.verified)), "");
             }
         }
         out.coverage = Some(covered.join("; "));

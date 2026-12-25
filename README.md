@@ -19,6 +19,15 @@ Tests a PC for real instead of asking its parts how they feel. Windows 11 first;
 
 If the PC crashes during a test, the next start says which test it died in.
 
+## Use
+
+1. Start `pc-integrity-checker.exe` and allow administrator rights. Windows warns about an unknown publisher because the file is not signed.
+2. Pick **Quick** for a first look or **Deep** for the real thing. Deep reads every sector of every drive, so let it run overnight.
+3. Close other programs first. The less RAM they use, the more gets tested.
+4. **Save report** puts a web page and a JSON file in your Documents folder. Every run is also kept in `%LOCALAPPDATA%\PC Integrity Checker\reports`.
+
+"No answer" means a check could not tell. It never counts as a pass.
+
 ## Safety
 
 - No check writes to a drive directly. The free-space test creates files in its own folder and deletes them.
@@ -32,11 +41,14 @@ See the Limits page in the app. In short: RAM in use by Windows, power supply vo
 
 ## Build
 
-Needs [Rust](https://rustup.rs) 1.89 or newer.
+Needs a current stable [Rust](https://rustup.rs). On Windows also the Visual Studio C++ build tools.
 
 ```
 cargo build --release
+cargo test --release
 ```
+
+The programs end up in `target/release`. GitHub also builds them on every push: open the newest run under Actions and download `pc-integrity-checker` at the bottom.
 
 `pc-integrity-checker.exe` is the window and asks for administrator rights. `pcic-cli.exe` is the command line version; see `pcic-cli --help`.
 
