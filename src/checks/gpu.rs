@@ -486,8 +486,9 @@ pub fn load(gpu: &Gpu, time: Duration, stop: &dyn Fn() -> bool, tick: &dyn Fn(f6
         })
     };
     // Size one job to about a tenth of a second. Much longer and Windows would
-    // reset the driver; much shorter and the GPU idles between jobs.
-    let mut rounds = 256u32;
+    // reset the driver; much shorter and the GPU idles between jobs. Start tiny,
+    // because the slowest GPUs are thousands of times slower than the fastest.
+    let mut rounds = 1u32;
     let reference: Vec<u8> = loop {
         gpu.queue.write_buffer(&params, 0, bytemuck::cast_slice(&[rounds, 0, 0, 0]));
         send(&slots[0]);
