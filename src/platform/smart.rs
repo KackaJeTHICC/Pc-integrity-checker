@@ -2,12 +2,14 @@
 
 use crate::model::{Outcome, Status};
 use crate::util::{bytes, plural};
+use serde::{Deserialize, Serialize};
 
 /// Health values in one shape for NVMe and SATA drives. A value the drive does
 /// not report is `None`, never zero.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Health {
-    pub source: &'static str,
+    pub source: String,
     /// The drive itself predicts its failure.
     pub failing: Option<bool>,
     pub reasons: Vec<String>,
@@ -25,6 +27,8 @@ pub struct Health {
     pub pending: Option<u64>,
     pub uncorrectable: Option<u64>,
     pub cable_errors: Option<u64>,
+    /// Minutes spent above the temperature where the drive slows down.
+    pub hot_minutes: Option<u64>,
 }
 
 fn u128_at(b: &[u8], at: usize) -> u64 {
@@ -48,7 +52,7 @@ pub fn parse_nvme(b: &[u8]) -> Option<Health> {
     ];
     let kelvin = u16::from_le_bytes([b[1], b[2]]) as i64;
     Some(Health {
-        source: "NVMe health log",
+        source: "NVMe health log".into(),
         // Bit 1 is only a temperature warning, not a failure prediction.
         failing: Some(warn & !0b10 != 0),
         reasons: (0..6).filter(|i| warn >> i & 1 == 1).map(|i| reasons[i].to_string()).collect(),
@@ -60,6 +64,10 @@ pub fn parse_nvme(b: &[u8]) -> Option<Health> {
         power_on_hours: Some(u128_at(b, 128)),
         unsafe_shutdowns: Some(u128_at(b, 144)),
         media_errors: Some(u128_at(b, 160)),
+        hot_minutes: b.get(192..200).map(|t| {
+            let n = |at| u32::from_le_bytes([t[at], t[at + 1], t[at + 2], t[at + 3]]) as u64;
+            n(0) + n(4)
+        }),
         ..Default::default()
     })
 }
@@ -70,7 +78,7 @@ pub fn parse_ata(data: &[u8], thresholds: &[u8]) -> Option<Health> {
     if data.len() < 362 || data[..362].iter().all(|x| *x == 0) {
         return None;
     }
-    let mut h = Health { source: "ATA SMART", failing: Some(false), ..Default::default() };
+    let mut h = Health { source: "ATA SMART".into(), failing: Some(false), ..Default::default() };
     for a in data[2..362].chunks_exact(12) {
         let (id, value) = (a[0], a[3]);
         if id == 0 {
@@ -191,6 +199,26 @@ pub fn judge_change(name: &str, before: &Health, after: &Health, out: &mut Outco
             );
         }
     }
+    if let (Some(a), Some(b)) = (before.hot_minutes, after.hot_minutes)
+        && b > a
+    {
+        out.advise(
+            Status::Warn,
+            format!("{name} ran too hot for {} during the test", plural((b - a) as usize, "minute", "minutes")),
+            "Counted by the drive itself. Drives slow down when that happens.",
+            "Add a heatsink or improve the airflow over it.",
+        );
+    }
+}
+
+/// Firmware versions known to damage or wear out the drive they run on.
+pub fn bad_firmware(model: &str, firmware: &str) -> Option<&'static str> {
+    // Samsung published fixed versions for both in early 2023.
+    match firmware {
+        "3B2QGXA7" if model.contains("980 PRO") => Some("This version can make the drive lock itself to read-only and die. Version 5B2QGXA7 fixes it."),
+        "0B2QJXD7" if model.contains("990 PRO") => Some("This version wears the drive out far too fast. Version 1B2QJXD7 fixes it. Lost health does not come back."),
+        _ => None,
+    }
 }
 
 pub fn facts(h: &Health, name: &str, out: &mut Outcome) {
@@ -288,6 +316,26 @@ mod tests {
         (limits[2], limits[3]) = (5, 36);
         let h = parse_ata(&ata(&[(5, 1, 20, 900)]), &limits).unwrap();
         assert_eq!(h.failing, Some(true));
+    }
+
+    #[test]
+    fn firmware_with_a_known_fault_is_recognised() {
+        assert!(bad_firmware("Samsung SSD 980 PRO 2TB", "3B2QGXA7").is_some());
+        assert!(bad_firmware("Samsung SSD 980 PRO 2TB", "5B2QGXA7").is_none());
+        assert!(bad_firmware("Other", "3B2QGXA7").is_none());
+    }
+
+    #[test]
+    fn heat_during_a_test_is_a_warning() {
+        let at = |minutes: u32| {
+            let mut b = nvme();
+            b[192..196].copy_from_slice(&minutes.to_le_bytes());
+            parse_nvme(&b).unwrap()
+        };
+        let mut out = Outcome::default();
+        judge_change("SSD", &at(5), &at(8), &mut out);
+        assert_eq!(out.worst(), Status::Warn);
+        assert!(out.findings[0].title.contains("3 minutes"));
     }
 
     #[test]

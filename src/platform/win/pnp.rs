@@ -1,6 +1,6 @@
 //! Installed devices, their drivers and their PCIe links.
 
-use super::super::PcieLink;
+use super::super::{PcieLink, parse};
 use chrono::{DateTime, Utc};
 use windows::Win32::Devices::DeviceAndDriverInstallation::*;
 use windows::Win32::Devices::Properties::*;
@@ -12,6 +12,7 @@ pub struct Device {
     pub name: String,
     pub class: String,
     pub id: String,
+    pub parent: String,
     pub problem: u32,
     pub driver_version: String,
     pub driver_provider: String,
@@ -84,6 +85,7 @@ fn list(bus: Option<&str>) -> Vec<Device> {
         found.push(Device {
             link: link(&set, &d, &name, &id),
             class: set.text(&d, DEVPKEY_Device_Class),
+            parent: set.text(&d, DEVPKEY_Device_Parent),
             problem: set.number(&d, DEVPKEY_Device_ProblemCode).unwrap_or(0),
             driver_version: set.text(&d, DEVPKEY_Device_DriverVersion),
             driver_provider: set.text(&d, DEVPKEY_Device_DriverProvider),
@@ -121,5 +123,15 @@ pub fn devices() -> Vec<Device> {
 }
 
 pub fn pcie_links() -> Vec<PcieLink> {
-    list(Some("PCI")).into_iter().filter_map(|d| d.link).collect()
+    let mut all = list(Some("PCI"));
+    let bridge = |d: &Device| d.id.starts_with("PCI\\") && d.class == "System" && d.link.is_some();
+    let pairs: Vec<_> = parse::slot_links(&all, |d| &d.id, |d| &d.parent, bridge).into_iter().filter(|(i, _)| all[*i].class == "Display").collect();
+    for (card, switch) in pairs {
+        if let (Some(slot), Some(mut link)) = (all[switch].link.clone(), all[card].link.clone()) {
+            (link.speed, link.width) = (slot.speed, slot.width);
+            (link.max_speed, link.max_width) = (slot.max_speed, slot.max_width);
+            all[card].link = Some(link);
+        }
+    }
+    all.into_iter().filter_map(|d| d.link).collect()
 }

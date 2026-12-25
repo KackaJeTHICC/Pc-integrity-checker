@@ -93,7 +93,7 @@ fn run() -> anyhow::Result<ExitCode> {
         }
     }
 
-    let mut run = Run::start(list, opts, Some(journal::path()));
+    let mut run = Run::start(list, opts, Some(journal::path()), Some(report::archive_dir()));
     let mut shown = 0;
     let mut last = String::new();
     loop {
@@ -133,7 +133,9 @@ fn run() -> anyhow::Result<ExitCode> {
     if let Some(p) = data {
         std::fs::write(p, report::json(&r))?;
     }
-    report::save(&r, &report::archive_dir())?;
+    if let Some(e) = run.ctx.live().save_error {
+        eprintln!("Could not keep a copy of the report: {e}");
+    }
     Ok(match r.worst() {
         Status::Fail => ExitCode::from(2),
         Status::Warn | Status::Unknown => ExitCode::from(1),

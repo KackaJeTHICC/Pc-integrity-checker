@@ -157,9 +157,9 @@ impl App {
             journal::Leftover::Nothing => {}
             journal::Leftover::StillRunning => self.blocked = true,
             journal::Leftover::Interrupted(r, verdict) => {
-                self.notice = r.results.last().and_then(|c| c.findings.first()).map(|f| f.title.clone());
+                self.notice = r.results.last().and_then(|c| c.findings.first()).map(|f| format!("{}. See Results.", f.title));
                 let _ = report::save(&r, &report::archive_dir());
-                if verdict == journal::Verdict::PcWentDown {
+                if verdict != journal::Verdict::AppEnded {
                     self.page = Page::Results;
                 }
                 self.report = Some(r);
@@ -170,7 +170,7 @@ impl App {
     fn start(&mut self) {
         let list = self.checks.iter().filter(|c| self.chosen.contains(c.id())).cloned().collect();
         self.notice = None;
-        self.run = Some(Run::start(list, self.opts.clone(), Some(journal::path())));
+        self.run = Some(Run::start(list, self.opts.clone(), Some(journal::path()), Some(report::archive_dir())));
     }
 
     /// A rough guess in seconds, for the start button.
@@ -217,7 +217,7 @@ impl App {
             warn_box(ui, "Another copy of this app is running a test, or was closed seconds ago. This clears by itself once that copy is gone.");
         }
         if let Some(n) = &self.notice {
-            warn_box(ui, &format!("{n}. See Results."));
+            warn_box(ui, n);
         }
         ui.columns(2, |c| {
             for (ui, (preset, text)) in c.iter_mut().zip([
@@ -645,11 +645,12 @@ impl eframe::App for App {
             return;
         }
         if self.run.as_ref().is_some_and(Run::finished) {
-            if let Some(r) = self.run.take().and_then(|mut r| r.take_report()) {
-                if let Err(e) = report::save(&r, &report::archive_dir()) {
-                    self.notice = Some(format!("Could not keep a copy of the report: {e}"));
+            if let Some(mut run) = self.run.take() {
+                self.notice = run.ctx.live().save_error.map(|e| format!("Could not keep a copy of the report: {e}"));
+                match run.take_report() {
+                    Some(r) => self.report = Some(r),
+                    None => self.notice = Some("The run ended without a report. Please start it again.".into()),
                 }
-                self.report = Some(r);
             }
             self.page = Page::Results;
             if self.closing {

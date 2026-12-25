@@ -11,6 +11,8 @@ use std::time::{Duration, Instant};
 
 const CHUNK: usize = 64 << 20;
 const KEEP_ERRORS: usize = 64;
+/// Past this point more errors add nothing, and counting them takes ages.
+const ENOUGH_ERRORS: u64 = 100_000;
 
 /// The value every word should hold, computed from its index alone.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -79,6 +81,11 @@ impl Errors {
     #[cold]
     #[inline(never)]
     fn record(&self, word: *const u64, index: u64, expected: u64, actual: u64) {
+        self.bits.fetch_or(expected ^ actual, Ordering::Relaxed);
+        // Only the first few errors get a closer look, because it is slow.
+        if self.count.fetch_add(1, Ordering::Relaxed) >= KEEP_ERRORS as u64 {
+            return;
+        }
         let mut transient = false;
         for _ in 0..4 {
             flush(word);
@@ -86,8 +93,6 @@ impl Errors {
                 transient = true;
             }
         }
-        self.count.fetch_add(1, Ordering::Relaxed);
-        self.bits.fetch_or(expected ^ actual, Ordering::Relaxed);
         let mut kept = self.kept.lock().unwrap_or_else(|e| e.into_inner());
         if kept.len() < KEEP_ERRORS {
             kept.push(BadWord { index, address: word as usize, expected, actual, transient });
@@ -401,7 +406,8 @@ pub fn run_test(
     let mut done = 0.0;
     let mut traffic = 0.0;
     let mut passes_done = 0;
-    let over = || ctx.cancelled() || until.is_some_and(|t| Instant::now() >= t);
+    let hopeless = || errors.count.load(Ordering::Relaxed) > ENOUGH_ERRORS;
+    let over = || ctx.cancelled() || hopeless() || until.is_some_and(|t| Instant::now() >= t);
     'all: for (pass, steps) in plans.iter().enumerate() {
         for step in steps {
             if over() {
@@ -423,11 +429,10 @@ pub fn run_test(
             done += step.weight();
             traffic += step.weight() * size as f64;
         }
-        passes_done += 1;
-        // Past this point more errors add nothing.
-        if errors.count.load(Ordering::Relaxed) > 100_000 {
+        if over() {
             break;
         }
+        passes_done += 1;
     }
     Ok(Tested { bytes: size, locked, passes_done, traffic: traffic as u64 })
 }
@@ -446,7 +451,8 @@ pub fn explain(errors: &Errors, out: &mut Outcome) {
     let bits = errors.bits.load(Ordering::Relaxed);
     let kept = errors.kept.lock().unwrap_or_else(|e| e.into_inner());
     let lines: Vec<String> = (0..64).filter(|b| bits >> b & 1 == 1).map(|b: u32| b.to_string()).collect();
-    let mut detail = if lines.len() <= 8 {
+    let mut detail = if count > ENOUGH_ERRORS { "Stopped early, because this many errors leave no doubt. ".to_string() } else { String::new() };
+    detail += &if lines.len() <= 8 {
         format!("Only data bit {} ever went wrong. That pattern points at one chip or one bad contact. ", lines.join(", "))
     } else {
         format!("{} of 64 data bits went wrong. ", lines.len())

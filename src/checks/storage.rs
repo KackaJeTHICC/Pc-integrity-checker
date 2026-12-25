@@ -4,6 +4,7 @@
 //! files in free space and deletes them again.
 
 use crate::engine::{Check, Ctx, DriveMap, Tile};
+use crate::history::{self, History};
 use crate::model::*;
 use crate::platform::{self, DirectFile, Drive, LockedMem, smart};
 use crate::util::{bytes, duration, mix, plural};
@@ -17,6 +18,11 @@ const BLOCK: u64 = 4 << 20;
 const TILES: usize = 1200;
 /// Give up on a drive after this many bad spots. More reads only hurt it.
 const MAX_BAD: usize = 200;
+/// Longest time to spend on finding the exact bad sectors in one block. A drive
+/// can take many seconds to give up on each sector.
+const NARROW: Duration = Duration::from_secs(120);
+/// Slow blocks to read a second time.
+const MAX_RECHECK: usize = 200;
 
 /// Where the surface test reads from. Real drives and test doubles.
 pub trait Source: Sync {
@@ -42,7 +48,7 @@ pub struct BadSpot {
 pub struct Surface {
     pub read: u64,
     pub bad: Vec<BadSpot>,
-    /// Offsets that were slow twice in a row, with the time of the second read.
+    /// Offsets that were slow twice, with the time of the second read.
     pub slow: Vec<(u64, Duration)>,
     pub gave_up: bool,
     pub gone: bool,
@@ -109,6 +115,8 @@ pub fn scan(
     let next = AtomicU64::new(0);
     let halt = AtomicBool::new(false);
     let out = Mutex::new(Surface::default());
+    // Reads that took long once: list position, offset, length.
+    let suspects = Mutex::new(vec![]);
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
@@ -124,25 +132,29 @@ pub fn scan(
                     let len = BLOCK.min(size - offset);
                     let begin = Instant::now();
                     let read = src.read_at(&mut buf[..len as usize], offset);
-                    let mut took = begin.elapsed();
+                    let took = begin.elapsed();
                     let mut tile = Tile::Good;
                     let mut found = vec![];
                     match read {
                         Ok(n) if n as u64 == len => {
                             if took > slow_after {
-                                // Other programs cause one slow read. A weak
-                                // spot is slow again.
-                                let again = Instant::now();
-                                let _ = src.read_at(&mut buf[..len as usize], offset);
-                                took = again.elapsed();
-                                if took > slow_after {
-                                    tile = Tile::Slow;
-                                }
+                                suspects.lock().unwrap_or_else(|e| e.into_inner()).push((i, offset, len));
                             }
                         }
                         _ => {
                             tile = Tile::Bad;
-                            narrow(src, buf, offset, len, sector, &mut found, stop);
+                            let limit = Instant::now() + NARROW;
+                            let quit = || stop() || Instant::now() >= limit;
+                            narrow(src, buf, offset, len, sector, &mut found, &quit);
+                            if quit() && !found.iter().any(|b| !b.recovered) {
+                                // Known to be bad, but no time to say where exactly.
+                                found.push(BadSpot {
+                                    offset,
+                                    len,
+                                    recovered: false,
+                                    error: "not narrowed down further".into(),
+                                });
+                            }
                             if found.is_empty() {
                                 found.push(BadSpot {
                                     offset,
@@ -156,9 +168,6 @@ pub fn scan(
                     let done = {
                         let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
                         o.read += len;
-                        if tile == Tile::Slow {
-                            o.slow.push((offset, took));
-                        }
                         // A whole block without one readable sector, twice, means
                         // the drive dropped off, not that it has bad sectors.
                         let dead = found.iter().filter(|b| !b.recovered).map(|b| b.len).sum::<u64>();
@@ -182,9 +191,62 @@ pub fn scan(
         }
     });
     let mut o = out.into_inner().unwrap_or_else(|e| e.into_inner());
+    let mut suspects = suspects.into_inner().unwrap_or_else(|e| e.into_inner());
+    if !o.gone && !o.gave_up {
+        suspects.sort_unstable();
+        o.slow = recheck(src, size, &list, &suspects, slow_after, &o.speeds, stop);
+        for (offset, _) in &o.slow {
+            tick(o.read, (*offset as u128 * TILES as u128 / size as u128) as usize, Tile::Slow);
+        }
+    }
     o.bad.sort_by_key(|b| b.offset);
     o.slow.sort_by_key(|s| s.0);
     o
+}
+
+/// Reads slow blocks once more. Other programs can slow down one read, but a
+/// weak spot is slow every time.
+fn recheck(
+    src: &dyn Source,
+    size: u64,
+    list: &[u64],
+    suspects: &[(usize, u64, u64)],
+    slow_after: Duration,
+    speeds: &[f64],
+    stop: &(dyn Fn() -> bool + Sync),
+) -> Vec<(u64, Duration)> {
+    let mut slow = vec![];
+    let Some(last) = suspects.last() else { return slow };
+    let Some(mut mem) = LockedMem::new(BLOCK as usize) else { return slow };
+    let buf = mem.bytes();
+    // A slow drive, such as an old USB stick, is slow everywhere. Only blocks far
+    // behind its own usual pace count.
+    let mut sorted = speeds.to_vec();
+    sorted.sort_by(f64::total_cmp);
+    let usual = sorted.get(sorted.len() / 2).map_or(Duration::ZERO, |s| Duration::from_secs_f64(BLOCK as f64 / s.max(1.0)));
+    let limit = slow_after.max(usual * 4);
+    // The drive may still hold the newest blocks in its own memory and answer
+    // from there. Push them out with other data first.
+    const CACHE: u64 = 256 << 20;
+    if (list.len() - last.0) as u64 * BLOCK < CACHE {
+        for n in 0..(CACHE / BLOCK).min(size / BLOCK / 2) {
+            if stop() {
+                return slow;
+            }
+            let _ = src.read_at(buf, n * BLOCK);
+        }
+    }
+    for (_, offset, len) in suspects.iter().take(MAX_RECHECK) {
+        if stop() {
+            break;
+        }
+        let begin = Instant::now();
+        let _ = src.read_at(&mut buf[..*len as usize], *offset);
+        if begin.elapsed() > limit {
+            slow.push((*offset, begin.elapsed()));
+        }
+    }
+    slow
 }
 
 fn chosen(ctx: &Ctx) -> Vec<Drive> {
@@ -250,7 +312,7 @@ impl Check for SurfaceTest {
             };
             ctx.log(format!("Reading {name}"));
             ctx.set_map(Some(DriveMap { title: name.clone(), tiles: vec![Tile::Untouched; TILES] }));
-            let workers = if d.rotational || d.bus == "USB" { 1 } else { 4 };
+            let workers = if d.rotational || ["USB", "Card"].contains(&d.bus.as_str()) { 1 } else { 4 };
             let slow = Duration::from_millis(if d.rotational { 1000 } else { 700 });
             let goal = blocks(d.size, percent).len() as u64 * BLOCK;
             let begin = Instant::now();
@@ -266,6 +328,9 @@ impl Check for SurfaceTest {
             });
             covered.push(format!("{}: {} of {}", d.model, bytes(s.read.min(d.size)), bytes(d.size)));
             describe(&name, d, &s, out);
+            if s.read < goal.min(d.size) && !s.gone && !s.gave_up && !ctx.cancelled() {
+                out.add(Status::Unknown, format!("{name} was not read to the end"), format!("Only {} of {}. Close some programs to free memory and try again.", bytes(s.read), bytes(goal.min(d.size))));
+            }
             if let (Some(a), Some(b)) = (before, platform::smart(d)) {
                 smart::judge_change(&name, &a, &b, out);
             }
@@ -299,12 +364,15 @@ fn describe(name: &str, d: &Drive, s: &Surface, out: &mut Outcome) {
         return;
     }
     if !hard.is_empty() {
-        let list: Vec<String> = hard.iter().take(20).map(|b| format!("sector {} ({})", b.offset / d.sector as u64, b.error)).collect();
+        let list: Vec<String> = hard.iter().take(20).map(|b| {
+            let (at, count) = (b.offset / d.sector as u64, b.len / d.sector as u64);
+            if count > 1 { format!("somewhere in sectors {at} to {} ({})", at + count - 1, b.error) } else { format!("sector {at} ({})", b.error) }
+        }).collect();
         out.advise(
             Status::Fail,
-            format!("{name} has {}{}", plural(hard.len(), "unreadable sector", "unreadable sectors"), if s.gave_up { " or more" } else { "" }),
+            format!("{name} has {}{}", plural(hard.len(), "unreadable spot", "unreadable spots"), if s.gave_up { " or more" } else { "" }),
             format!("{}{}", list.join("\n"), if s.gave_up { "\nStopped early so the test doesn't wear out a dying drive." } else { "" }),
-            "Back up this drive now, before anything else. Files on these sectors are already damaged. Then replace the drive.",
+            "Back up this drive now, before anything else. Files stored there are already damaged. Then replace the drive.",
         );
     }
     let soft = s.bad.len() - hard.len();
@@ -321,7 +389,7 @@ fn describe(name: &str, d: &Drive, s: &Surface, out: &mut Outcome) {
         let many = s.slow.len() as u64 * BLOCK * 200 > s.read; // over 0.5%
         out.add(
             if many || d.rotational { Status::Warn } else { Status::Info },
-            format!("{name} was slow twice in a row at {}", plural(s.slow.len(), "spot", "spots")),
+            format!("{name} was slow twice at {}", plural(s.slow.len(), "spot", "spots")),
             format!("The slowest 4 MB took {} ms. Weak areas do this, but so does a drive busy with other work.", worst.as_millis()),
         );
     }
@@ -343,7 +411,7 @@ impl Check for DriveHealth {
         Category::Storage
     }
     fn about(&self) -> &'static str {
-        "Reads what each drive records about itself: wear, bad sectors, media errors, temperature. Many USB enclosures hide this. A clean record alone proves little, which is why the surface read exists."
+        "Reads what each drive records about itself: wear, bad sectors, media errors, temperature. Remembers the values and says if they got worse since the last check. Many USB enclosures hide this. A clean record alone proves little, which is why the surface read exists."
     }
 
     fn run(&self, ctx: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
@@ -352,14 +420,27 @@ impl Check for DriveHealth {
         }
         let drives = chosen(ctx);
         anyhow::ensure!(!drives.is_empty(), "No drives found.");
+        let mut past = History::load(&history::path());
         for d in &drives {
+            if let Some(text) = smart::bad_firmware(&d.model, &d.firmware) {
+                out.advise(
+                    Status::Warn,
+                    format!("{} runs firmware {} with a known fault", d.label(), d.firmware),
+                    text,
+                    "Back up the drive, then update its firmware with the maker's own program, such as Samsung Magician.",
+                );
+            }
             match platform::smart(d) {
                 Some(h) => {
                     smart::facts(&h, &d.label(), out);
                     smart::judge(&d.label(), &h, d.rotational, out);
+                    past.compare(d, &h, chrono::Local::now(), out);
                 }
                 None => out.add(Status::Unknown, format!("{} gives no health data", d.label()), "Common for USB, RAID and virtual drives."),
             }
+        }
+        if let Err(e) = past.save(&history::path()) {
+            ctx.log(format!("Could not store the drive history: {e}"));
         }
         Ok(())
     }
@@ -423,7 +504,7 @@ pub fn write_test(
     const FILE: u64 = 1 << 30;
     let mut r = WriteResult::default();
     let mut mem = LockedMem::new(BLOCK as usize).ok_or_else(|| io::Error::other("out of memory"))?;
-    let salt = mix(std::process::id() as u64 ^ total);
+    let salt = mix(std::time::UNIX_EPOCH.elapsed().map_or(0, |t| t.as_nanos() as u64) ^ std::process::id() as u64);
     let mut files = vec![];
     let mut at = 0;
     'write: while at < total {
@@ -588,8 +669,12 @@ impl Check for DriveSpeed {
             };
             let time = Duration::from_secs(3);
             let threads = if d.rotational { 1 } else { 4 };
-            let long = measure(&file, d.size, BLOCK, threads, time, false);
-            let small = measure(&file, d.size, 4096.max(d.sector as u64), 1, time, true);
+            let (long, a) = measure(&file, d.size, BLOCK, threads, time, false);
+            let (small, b) = measure(&file, d.size, 4096.max(d.sector as u64), 1, time, true);
+            if let Some(e) = a.or(b) {
+                out.advise(Status::Fail, format!("{} returned an error while being measured", d.label()), e, "Run the drive surface read. It shows how far the damage goes.");
+                continue;
+            }
             let ms = 1000.0 * 4096.0 / small.max(1.0);
             out.fact(d.label(), format!("{}/s long reads, {ms:.2} ms per small random read", bytes(long as u64)));
             let mb = long / 1e6;
@@ -614,26 +699,31 @@ impl Check for DriveSpeed {
     }
 }
 
-fn measure(src: &dyn Source, size: u64, block: u64, threads: usize, time: Duration, random: bool) -> f64 {
+fn measure(src: &dyn Source, size: u64, block: u64, threads: usize, time: Duration, random: bool) -> (f64, Option<String>) {
     let total = AtomicU64::new(0);
     let next = AtomicU64::new(0);
     let slots = (size / block).max(1);
+    let error = Mutex::new(None);
     let begin = Instant::now();
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
                 let Some(mut mem) = LockedMem::new(block as usize) else { return };
-                while begin.elapsed() < time {
+                while begin.elapsed() < time && error.lock().unwrap_or_else(|e| e.into_inner()).is_none() {
                     let i = next.fetch_add(1, Ordering::Relaxed);
                     let slot = if random { mix(i) % slots } else { (slots / 3 + i) % slots };
-                    if let Ok(n) = src.read_at(mem.bytes(), slot * block) {
-                        total.fetch_add(n as u64, Ordering::Relaxed);
+                    match src.read_at(mem.bytes(), slot * block) {
+                        Ok(n) => {
+                            total.fetch_add(n as u64, Ordering::Relaxed);
+                        }
+                        Err(e) => *error.lock().unwrap_or_else(|e| e.into_inner()) = Some(e.to_string()),
                     }
                 }
             });
         }
     });
-    total.load(Ordering::Relaxed) as f64 / begin.elapsed().as_secs_f64()
+    let rate = total.load(Ordering::Relaxed) as f64 / begin.elapsed().as_secs_f64();
+    (rate, error.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
 #[cfg(test)]
@@ -646,6 +736,9 @@ mod tests {
         bad: Vec<u64>,
         flaky: Mutex<Vec<u64>>,
         slow: Option<u64>,
+        /// Blocks the drive answers from its own memory once read.
+        cache: usize,
+        recent: Mutex<Vec<u64>>,
         dies_after: Option<u64>,
         reads: AtomicU64,
         seen: Mutex<std::collections::BTreeSet<u64>>,
@@ -653,7 +746,7 @@ mod tests {
 
     impl Fake {
         fn new(size: u64) -> Self {
-            Fake { size, bad: vec![], flaky: Mutex::default(), slow: None, dies_after: None, reads: AtomicU64::new(0), seen: Mutex::default() }
+            Fake { size, bad: vec![], flaky: Mutex::default(), slow: None, cache: 0, recent: Mutex::default(), dies_after: None, reads: AtomicU64::new(0), seen: Mutex::default() }
         }
         fn scan(&self, percent: u32) -> Surface {
             scan(self, self.size, 512, percent, 3, Duration::from_millis(30), &|| false, &|_, _, _| {})
@@ -671,7 +764,15 @@ mod tests {
             }
             self.seen.lock().unwrap().insert(offset);
             let hit = |s: &u64| s * 512 >= offset && s * 512 < end;
-            if self.slow.as_ref().is_some_and(hit) {
+            let cached = {
+                let mut r = self.recent.lock().unwrap();
+                let known = r.contains(&offset);
+                r.push(offset);
+                let old = r.len().saturating_sub(self.cache);
+                r.drain(..old);
+                known
+            };
+            if self.slow.as_ref().is_some_and(hit) && !cached {
                 std::thread::sleep(Duration::from_millis(40));
             }
             if self.bad.iter().any(hit) {
@@ -724,6 +825,44 @@ mod tests {
         d.slow = Some(BLOCK / 512 + 3);
         let s = d.scan(100);
         assert_eq!(s.slow.iter().map(|x| x.0).collect::<Vec<_>>(), [BLOCK]);
+    }
+
+    #[test]
+    fn the_drives_own_cache_does_not_hide_a_slow_spot() {
+        let mut d = Fake::new(400 * BLOCK);
+        d.cache = 16;
+        d.slow = Some(399 * BLOCK / 512);
+        assert_eq!(d.scan(100).slow.len(), 1);
+    }
+
+    #[test]
+    fn a_drive_that_is_slow_everywhere_has_no_slow_spots() {
+        struct Stick;
+        impl Source for Stick {
+            fn read_at(&self, buf: &mut [u8], _: u64) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(8));
+                Ok(buf.len())
+            }
+        }
+        let s = scan(&Stick, 6 * BLOCK, 512, 100, 1, Duration::from_millis(4), &|| false, &|_, _, _| {});
+        assert!(s.slow.is_empty() && s.read == 6 * BLOCK);
+    }
+
+    #[test]
+    fn stopping_early_does_not_turn_a_bad_spot_into_a_good_one() {
+        let mut d = Fake::new(BLOCK);
+        d.bad = vec![100];
+        let reads = &d.reads;
+        let stop = || reads.load(Ordering::Relaxed) >= 3;
+        let s = scan(&d, d.size, 512, 100, 1, Duration::from_secs(1), &stop, &|_, _, _| {});
+        assert!(s.bad.iter().any(|b| !b.recovered), "{:?}", s.bad);
+    }
+
+    #[test]
+    fn a_read_error_shows_up_in_the_speed_test() {
+        let mut d = Fake::new(8 * BLOCK);
+        d.bad = (0..8 * BLOCK / 512).collect();
+        assert!(measure(&d, d.size, BLOCK, 2, Duration::from_millis(50), false).1.is_some());
     }
 
     #[test]

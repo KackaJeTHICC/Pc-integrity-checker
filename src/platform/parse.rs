@@ -11,10 +11,21 @@ pub struct Event {
     pub provider: String,
     pub id: u32,
     pub time: DateTime<Local>,
+    /// 1 critical, 2 error, 3 warning, 4 information.
+    pub level: u32,
     pub data: Vec<(String, String)>,
 }
 
 impl Event {
+    /// What this event says about the hardware, or `None` if nothing.
+    pub fn meaning(&self) -> Option<(&'static str, Weight)> {
+        match meaning(&self.provider, self.id)? {
+            // Windows gives new kinds of errors new numbers now and then.
+            (_, Weight::Note) if self.level <= 2 && self.provider.ends_with("WHEA-Logger") => Some(("hardware error of another kind (WHEA)", Weight::Problem)),
+            m => Some(m),
+        }
+    }
+
     pub fn get(&self, name: &str) -> Option<&str> {
         self.data.iter().find(|d| d.0 == name).map(|d| d.1.as_str())
     }
@@ -76,7 +87,21 @@ pub fn event(xml: &str) -> Option<Event> {
         data.push((name, unescape(&rest[end + 1..close])));
         rest = &rest[close + 7..];
     }
+    if data.is_empty() {
+        // Some providers write their own elements instead of `Data`.
+        let mut rest = element(xml, "UserData").unwrap_or("");
+        while let Some(at) = rest.find('<') {
+            rest = &rest[at + 1..];
+            let Some(end) = rest.find('>') else { break };
+            let name = rest[..end].split([' ', '/']).next().unwrap_or("");
+            let body = &rest[end + 1..];
+            if !name.is_empty() && body.find('<').is_some_and(|b| body[b..].starts_with(&format!("</{name}>"))) {
+                data.push((name.to_string(), unescape(&body[..body.find('<').unwrap_or(0)])));
+            }
+        }
+    }
     Some(Event {
+        level: element(system, "Level").and_then(|l| l.trim().parse().ok()).unwrap_or(4),
         provider: attribute(&provider[..provider.find('>')?], "Name")?,
         id: element(system, "EventID")?.trim().parse().ok()?,
         time: DateTime::parse_from_rfc3339(&attribute(&created[..created.find('>')?], "SystemTime")?).ok()?.with_timezone(&Local),
@@ -93,10 +118,10 @@ pub enum Weight {
 }
 
 /// What a hardware-related event means, or `None` if it is not one.
-pub fn meaning(provider: &str, id: u32) -> Option<(&'static str, Weight)> {
+fn meaning(provider: &str, id: u32) -> Option<(&'static str, Weight)> {
     let p = provider.to_ascii_lowercase();
     Some(match (p.as_str(), id) {
-        ("microsoft-windows-whea-logger", 1 | 18 | 20) => ("fatal hardware error (WHEA)", Weight::Fault),
+        ("microsoft-windows-whea-logger", 1 | 18 | 20 | 46) => ("fatal hardware error (WHEA)", Weight::Fault),
         ("microsoft-windows-whea-logger", 17) => ("corrected PCIe error (WHEA)", Weight::Problem),
         ("microsoft-windows-whea-logger", 19) => ("corrected processor error (WHEA)", Weight::Problem),
         ("microsoft-windows-whea-logger", 47) => ("corrected memory error (WHEA)", Weight::Problem),
@@ -111,6 +136,7 @@ pub fn meaning(provider: &str, id: u32) -> Option<(&'static str, Weight)> {
         ("ntfs" | "microsoft-windows-ntfs", 55) => ("damaged file system structure", Weight::Problem),
         ("display", 4101) => ("graphics driver hung and was restarted", Weight::Problem),
         ("nvlddmkm", 13 | 14 | 153) => ("NVIDIA graphics error", Weight::Problem),
+        ("microsoft-windows-memorydiagnostics-results", 1102 | 1202) => ("RAM errors found by the restart memory test", Weight::Fault),
         ("microsoft-windows-kernel-processor-power", 37) => ("firmware is limiting the processor speed", Weight::Note),
         _ => return None,
     })
@@ -212,8 +238,47 @@ pub fn support_end(build: u32) -> Option<(NaiveDate, NaiveDate)> {
         22631 => (d(2025, 11, 11)?, d(2026, 11, 10)?),
         26100 => (d(2026, 10, 13)?, d(2027, 10, 12)?),
         26200 => (d(2027, 10, 12)?, d(2028, 10, 10)?),
+        26300 => (d(2028, 10, 10)?, d(2029, 10, 9)?),
+        28000 => (d(2028, 3, 14)?, d(2029, 3, 13)?),
         _ => return None,
     })
+}
+
+/// What a missing CPU microcode update means. Desktop chips of the 13th and 14th
+/// Core generation damage themselves on versions before 0x12B.
+pub fn cpu_microcode(name: &str, identifier: &str, revision: u32) -> Option<(bool, &'static str)> {
+    // Family 6, model 183, stepping 1. Other steppings count their versions
+    // differently, and Intel says the mobile chips don't have the fault.
+    let affected = name.contains("Core") && !name.contains("HX") && identifier.contains("Family 6 Model 183 Stepping 1");
+    match revision {
+        0 => None,
+        r if affected && r < 0x12B => Some((true, "Older versions let this CPU ask for too much voltage, which slowly damages it for good and causes crashes.")),
+        r if affected && r < 0x12F => Some((false, "The main fix is in place. The newer one covers a rare case: PCs that run for days with little to do.")),
+        _ => None,
+    }
+}
+
+/// The PCIe link of a graphics card with a switch of its own. AMD and Intel
+/// cards have one between the slot and the chip, and the chip only reports the
+/// link to that switch, not the one to the mainboard.
+pub fn slot_links<T>(list: &[T], id: impl Fn(&T) -> &str, parent: impl Fn(&T) -> &str, bridge: impl Fn(&T) -> bool) -> Vec<(usize, usize)> {
+    let on_card = |t: &T| {
+        let id = id(t).to_ascii_uppercase();
+        const INTEL: [&str; 6] = ["DEV_4FA0", "DEV_4FA1", "DEV_4FA4", "DEV_E2FF", "DEV_E2F0", "DEV_E2F1"];
+        bridge(t) && (id.contains("VEN_1002") || id.contains("VEN_8086") && INTEL.iter().any(|d| id.contains(d)))
+    };
+    let find = |name: &str| list.iter().position(|t| !name.is_empty() && id(t).eq_ignore_ascii_case(name));
+    let mut found = vec![];
+    for (i, t) in list.iter().enumerate().filter(|(_, t)| !bridge(t)) {
+        let mut top = None;
+        let mut next = find(parent(t));
+        while let Some(n) = next.filter(|n| on_card(&list[*n]) && top != Some(*n)) {
+            top = Some(n);
+            next = find(parent(&list[n]));
+        }
+        found.extend(top.map(|n| (i, n)));
+    }
+    found
 }
 
 /// Plain reason for the most common Device Manager problem codes.
@@ -250,8 +315,46 @@ mod tests {
         assert_eq!(e.time.to_utc().to_rfc3339(), "2026-01-05T10:11:12.123456700+00:00");
         assert_eq!(e.get("ErrorSource"), Some("4"));
         assert_eq!(e.data[2].1, "a & b");
-        assert_eq!(meaning(&e.provider, e.id).unwrap().1, Weight::Problem);
+        assert_eq!(e.meaning().unwrap().1, Weight::Problem);
+        let new = event(&XML.replace(">17<", ">999<").replace("<Level>3", "<Level>2")).unwrap();
+        assert_eq!(new.meaning().unwrap().1, Weight::Problem);
+        let note = event(&XML.replace(">17<", ">999<").replace("<Level>3", "<Level>4")).unwrap();
+        assert_eq!(note.meaning().unwrap().1, Weight::Note);
         assert!(event("<Event/>").is_none());
+    }
+
+    #[test]
+    fn parses_an_event_with_its_own_elements() {
+        let xml = XML.split("<EventData>").next().unwrap().replace("WHEA-Logger", "MemoryDiagnostics-Results").replace(">17<", ">1102<").replace("<Level>3", "<Level>2")
+            + "<UserData><Results xmlns='x'><LaunchType>Manual</LaunchType><CompletionType>Fail</CompletionType><NumBadPages>7</NumBadPages></Results></UserData></Event>";
+        let e = event(&xml).unwrap();
+        assert_eq!((e.level, e.get("CompletionType"), e.get("NumBadPages")), (2, Some("Fail"), Some("7")));
+        assert_eq!(e.meaning().unwrap().1, Weight::Fault);
+    }
+
+    #[test]
+    fn old_microcode_is_only_a_problem_on_affected_chips() {
+        let desktop = "Intel64 Family 6 Model 183 Stepping 1";
+        let name = "13th Gen Intel(R) Core(TM) i9-13900K";
+        assert!(cpu_microcode(name, desktop, 0x11D).unwrap().0);
+        assert!(!cpu_microcode(name, desktop, 0x12B).unwrap().0);
+        assert!(cpu_microcode(name, desktop, 0x12F).is_none());
+        assert!(cpu_microcode("Intel(R) Core(TM) i7-13700HX", desktop, 0x11D).is_none());
+        assert!(cpu_microcode("Intel(R) Core(TM) i5-13400", "Intel64 Family 6 Model 191 Stepping 2", 0x37).is_none());
+        assert!(cpu_microcode(name, desktop, 0).is_none(), "not reported");
+    }
+
+    #[test]
+    fn the_slot_link_is_found_behind_a_switch_on_the_card() {
+        // (id, parent, bridge)
+        let list = [
+            (r"PCI\VEN_1022&DEV_1483\0", "", true),
+            (r"PCI\VEN_1002&DEV_1478\1", r"PCI\VEN_1022&DEV_1483\0", true),
+            (r"PCI\VEN_1002&DEV_1479\2", r"PCI\VEN_1002&DEV_1478\1", true),
+            (r"PCI\VEN_1002&DEV_73BF\3", r"PCI\VEN_1002&DEV_1479\2", false),
+            (r"PCI\VEN_10DE&DEV_2206\4", r"PCI\VEN_1022&DEV_1483\0", false),
+        ];
+        assert_eq!(slot_links(&list, |t| t.0, |t| t.1, |t| t.2), [(3, 1)]);
     }
 
     #[test]
@@ -292,6 +395,7 @@ mod tests {
     #[test]
     fn unknown_windows_versions_get_no_verdict() {
         assert!(support_end(99999).is_none());
+        assert!(support_end(26300).unwrap().0 > support_end(26200).unwrap().0);
         assert_eq!(support_end(19045).unwrap().0, NaiveDate::from_ymd_opt(2025, 10, 14).unwrap());
     }
 }

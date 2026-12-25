@@ -8,7 +8,6 @@ use std::io;
 use std::os::fd::AsRawFd;
 use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 fn read(path: impl AsRef<Path>) -> Option<String> {
     Some(fs::read_to_string(path).ok()?.trim().to_string())
@@ -132,6 +131,7 @@ pub fn drives() -> Vec<Drive> {
             path: format!("/dev/{name}"),
             model: read(dir.join("device/model")).unwrap_or_else(|| name.clone()),
             serial: read(dir.join("device/serial")).unwrap_or_default(),
+            firmware: read(dir.join("device/firmware_rev")).or_else(|| read(dir.join("device/rev"))).unwrap_or_default(),
             bus: if name.starts_with("nvme") { "NVMe" } else if name.starts_with("vd") { "Virtual" } else { "SATA/USB" }.into(),
             size: blocks * 512,
             sector: read(dir.join("queue/logical_block_size")).and_then(|s| s.parse().ok()).unwrap_or(512),
@@ -236,12 +236,16 @@ pub fn play_wav(_wav: &'static [u8]) -> bool {
     false
 }
 
-pub struct GpuWatch;
-impl GpuWatch {
-    pub fn start() -> Self {
-        GpuWatch
-    }
-    pub fn finish(self) -> Option<String> {
-        None
-    }
+/// Sensors of cards other than NVIDIA's.
+pub fn gpu_sensors(_nvidia_done: bool) -> Vec<sensors::Sample> {
+    vec![]
+}
+
+pub fn has_battery() -> bool {
+    fs::read_dir("/sys/class/power_supply").into_iter().flatten().flatten().any(|e| read(e.path().join("type")).as_deref() == Some("Battery"))
+}
+
+/// Who restarted the system on purpose in that time, if anyone did.
+pub fn planned_restart(_from: chrono::DateTime<chrono::Local>, _to: chrono::DateTime<chrono::Local>) -> Option<String> {
+    None
 }
