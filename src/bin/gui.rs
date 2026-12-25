@@ -39,10 +39,14 @@ struct App {
     run: Option<Run>,
     report: Option<RunReport>,
     notice: Option<String>,
+    tool_notice: Option<String>,
     blocked: bool,
+    /// When the journal was last looked at, in window time.
+    looked: f64,
     closing: bool,
     screen_test: Option<usize>,
     keys: BTreeSet<Key>,
+    typing: bool,
     shown_check: Option<&'static str>,
 }
 
@@ -78,6 +82,13 @@ fn style(ctx: &egui::Context) {
             } else {
                 (Color32::from_rgb(246, 247, 249), Color32::WHITE, Color32::from_rgb(223, 227, 232))
             };
+            let (text, weak) = if theme == egui::Theme::Dark {
+                (Color32::from_rgb(230, 233, 237), Color32::from_rgb(154, 164, 177))
+            } else {
+                (Color32::from_rgb(28, 33, 40), Color32::from_rgb(93, 102, 115))
+            };
+            v.widgets.noninteractive.fg_stroke.color = text;
+            v.weak_text_color = Some(weak);
             v.panel_fill = back;
             v.faint_bg_color = card;
             v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, line);
@@ -126,25 +137,34 @@ impl App {
             run: None,
             report: report::latest(),
             notice: None,
+            tool_notice: None,
             blocked: false,
+            looked: 0.0,
             closing: false,
             screen_test: None,
             keys: BTreeSet::new(),
+            typing: false,
             shown_check: None,
         };
+        app.look_back();
+        app
+    }
+
+    /// Picks up a run that a crash cut short.
+    fn look_back(&mut self) {
+        self.blocked = false;
         match journal::leftover(&journal::path()) {
             journal::Leftover::Nothing => {}
-            journal::Leftover::StillRunning => app.blocked = true,
+            journal::Leftover::StillRunning => self.blocked = true,
             journal::Leftover::Interrupted(r, verdict) => {
-                app.notice = r.results.last().and_then(|c| c.findings.first()).map(|f| f.title.clone());
+                self.notice = r.results.last().and_then(|c| c.findings.first()).map(|f| f.title.clone());
                 let _ = report::save(&r, &report::archive_dir());
                 if verdict == journal::Verdict::PcWentDown {
-                    app.page = Page::Results;
+                    self.page = Page::Results;
                 }
-                app.report = Some(r);
+                self.report = Some(r);
             }
         }
-        app
     }
 
     fn start(&mut self) {
@@ -194,7 +214,7 @@ impl App {
             warn_box(ui, "Not running as administrator. Drive tests, health data and some Windows checks will give no answer.");
         }
         if self.blocked {
-            warn_box(ui, "Another copy of this app is already running a test. Close this window and use that one.");
+            warn_box(ui, "Another copy of this app is running a test, or was closed seconds ago. This clears by itself once that copy is gone.");
         }
         if let Some(n) = &self.notice {
             warn_box(ui, &format!("{n}. See Results."));
@@ -210,7 +230,7 @@ impl App {
                         self.opts = Options { skip_drives: self.opts.skip_drives.clone(), write_test_gb: self.opts.write_test_gb, ..preset };
                     }
                     ui.set_min_height(74.0);
-                    dim(ui, text);
+                    ui.with_layout(Layout::top_down(Align::Min), |ui| dim(ui, text));
                 });
             }
         });
@@ -390,9 +410,9 @@ impl App {
             if ui.button("Open Windows Memory Diagnostic").clicked()
                 && let Err(e) = platform::schedule_boot_memory_test()
             {
-                self.notice = Some(e.to_string());
+                self.tool_notice = Some(e.to_string());
             }
-            if let Some(n) = &self.notice {
+            if let Some(n) = &self.tool_notice {
                 ui.label(n);
             }
         });
@@ -410,20 +430,21 @@ impl App {
             ui.strong("Speakers");
             dim(ui, "Plays one second on the left, then one second on the right.");
             if ui.button("Play").clicked() && !platform::play_wav(tone()) {
-                self.notice = Some("Sound could not be played.".into());
+                self.tool_notice = Some("Sound could not be played.".into());
             }
         });
         ui.add_space(6.0);
         card(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.strong("Keyboard");
-                if ui.small_button("Reset").clicked() {
+                if ui.small_button(if self.typing { "Stop" } else { "Start" }).clicked() {
+                    self.typing = !self.typing;
                     self.keys.clear();
                 }
             });
-            dim(ui, "Press every key. Each one lights up once it works. Keys Windows handles itself, such as the Windows key, don't show up here.");
+            dim(ui, "Start it, then press every key. Each one lights up once it works. Keys Windows handles itself, such as the Windows key, don't show up here.");
             ui.add_space(4.0);
-            keyboard(ui, &mut self.keys);
+            keyboard(ui, &mut self.keys, self.typing);
         });
         ui.add_space(6.0);
         card(ui, |ui| {
@@ -535,7 +556,7 @@ fn drive_map(ui: &mut Ui, tiles: &[Tile]) {
     });
 }
 
-fn keyboard(ui: &mut Ui, seen: &mut BTreeSet<Key>) {
+fn keyboard(ui: &mut Ui, seen: &mut BTreeSet<Key>, on: bool) {
     use Key::*;
     let rows: [&[Key]; 7] = [
         &[Escape, F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12],
@@ -546,8 +567,12 @@ fn keyboard(ui: &mut Ui, seen: &mut BTreeSet<Key>) {
         &[Space, ArrowLeft, ArrowUp, ArrowDown, ArrowRight],
         &[Insert, Delete, Home, End, PageUp, PageDown],
     ];
+    if on {
+        // Keep Space, Enter and Tab from pressing buttons during the test.
+        ui.memory_mut(|m| m.focused().into_iter().for_each(|id| m.surrender_focus(id)));
+    }
     ui.input(|i| {
-        for e in &i.events {
+        for e in i.events.iter().filter(|_| on) {
             if let egui::Event::Key { key, physical_key, pressed: true, .. } = e {
                 // The position on the board matters, not the letter printed on it.
                 seen.insert(physical_key.unwrap_or(*key));
@@ -559,7 +584,7 @@ fn keyboard(ui: &mut Ui, seen: &mut BTreeSet<Key>) {
             ui.spacing_mut().item_spacing.x = 4.0;
             for k in row {
                 let on = seen.contains(k);
-                let text = RichText::new(k.symbol_or_name()).small().color(if on { Color32::WHITE } else { ui.visuals().weak_text_color() });
+                let text = RichText::new(k.name()).small().color(if on { Color32::WHITE } else { ui.visuals().weak_text_color() });
                 Frame::new()
                     .fill(if on { Color32::from_rgb(26, 127, 75) } else { ui.visuals().widgets.noninteractive.bg_stroke.color })
                     .corner_radius(4)
@@ -639,6 +664,14 @@ impl eframe::App for App {
                 self.closing = true;
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
+        }
+        if self.blocked {
+            // Reads a small file, and only while this message is up.
+            if ctx.input(|i| i.time) - self.looked > 2.0 {
+                self.looked = ctx.input(|i| i.time);
+                self.look_back();
+            }
+            ctx.request_repaint_after(Duration::from_secs(2));
         }
         egui::Panel::left("nav").resizable(false).exact_size(170.0).show(ui, |ui| {
             ui.add_space(14.0);

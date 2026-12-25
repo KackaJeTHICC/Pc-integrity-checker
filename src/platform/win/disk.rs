@@ -13,7 +13,7 @@ use windows::Win32::Storage::FileSystem::*;
 use windows::Win32::System::IO::{DeviceIoControl, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Ioctl::*;
 use windows::Win32::System::Threading::CreateEventW;
-use windows::core::{Error, HSTRING};
+use windows::core::HSTRING;
 
 struct Handle(HANDLE);
 unsafe impl Send for Handle {}
@@ -271,6 +271,6 @@ fn counters(drive: &Drive) -> Option<Health> {
 pub fn is_dirty(volume: &str) -> io::Result<bool> {
     let h = open(&format!(r"\\.\{volume}"), GENERIC_READ.0, OPEN_EXISTING, FILE_FLAGS_AND_ATTRIBUTES(0))?;
     let mut out = [0u8; 4];
-    control::<()>(&h, FSCTL_IS_VOLUME_DIRTY, None, &mut out).map_err(Error::from)?;
+    control::<()>(&h, FSCTL_IS_VOLUME_DIRTY, None, &mut out)?;
     Ok(out[0] & 1 == 1)
 }

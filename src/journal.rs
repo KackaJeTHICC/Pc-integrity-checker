@@ -5,7 +5,7 @@
 //! every few seconds during it, the engine writes what it is doing to disk. On
 //! the next start the leftover file says which test the PC died in.
 
-use crate::model::{CheckResult, RunReport};
+use crate::model::{Category, CheckResult, RunReport};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 pub struct Running {
     pub id: String,
     pub name: String,
+    pub category: Category,
     pub message: String,
     pub since: DateTime<Local>,
 }
@@ -66,7 +67,7 @@ impl Journal {
 
     /// The interrupted run as a report, with the interruption as a result.
     pub fn into_report(self, verdict: &Verdict) -> RunReport {
-        use crate::model::{Category, Finding, Status};
+        use crate::model::{Finding, Status};
         let mut report = self.report;
         if let Some(running) = self.running {
             let when = self.heartbeat.format("%Y-%m-%d %H:%M:%S");
@@ -95,7 +96,7 @@ impl Journal {
             report.results.push(CheckResult {
                 id: running.id,
                 name: running.name,
-                category: Category::Overview,
+                category: running.category,
                 status,
                 seconds: (self.heartbeat - running.since).num_seconds().max(0) as f64,
                 coverage: None,
@@ -158,6 +159,7 @@ mod tests {
             running: Some(Running {
                 id: "ram".into(),
                 name: "RAM".into(),
+                category: Category::Memory,
                 message: "pass 2".into(),
                 since: now - Duration::seconds(30),
             }),

@@ -81,5 +81,4 @@ opt-level = 2
 opt-level = 1
 
 [profile.release]
-lto = "thin"
 panic = "unwind"

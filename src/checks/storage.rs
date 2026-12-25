@@ -94,6 +94,7 @@ fn narrow(src: &dyn Source, buf: &mut [u8], offset: u64, len: u64, sector: u64, 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn scan(
     src: &dyn Source,
     size: u64,
@@ -230,6 +231,16 @@ impl Check for SurfaceTest {
                 break;
             }
             let name = d.label();
+            let before = platform::smart(d);
+            if before.as_ref().is_some_and(|h| h.failing == Some(true)) {
+                out.advise(
+                    Status::Fail,
+                    format!("{name} was left alone because it says it is failing"),
+                    "Hours of reading could finish it off.",
+                    "Back up this drive now and replace it.",
+                );
+                continue;
+            }
             let source = match DirectFile::open_drive(&d.path) {
                 Ok(f) => f,
                 Err(e) => {
@@ -239,7 +250,6 @@ impl Check for SurfaceTest {
             };
             ctx.log(format!("Reading {name}"));
             ctx.set_map(Some(DriveMap { title: name.clone(), tiles: vec![Tile::Untouched; TILES] }));
-            let before = platform::smart(d);
             let workers = if d.rotational || d.bus == "USB" { 1 } else { 4 };
             let slow = Duration::from_millis(if d.rotational { 1000 } else { 700 });
             let goal = blocks(d.size, percent).len() as u64 * BLOCK;
@@ -264,8 +274,9 @@ impl Check for SurfaceTest {
                 format!("{} read in {}", bytes(s.read.min(d.size)), duration(begin.elapsed().as_secs_f64())),
             );
         }
+        let any = !covered.is_empty();
         out.coverage = Some(covered.join("; "));
-        if percent < 100 {
+        if percent < 100 && any {
             out.add(
                 Status::Info,
                 format!("Only a {percent}% sample was read"),
@@ -387,7 +398,7 @@ impl Drop for Scratch {
 
 fn stamp(buf: &mut [u64], position: u64, salt: u64) {
     for (i, w) in buf.iter_mut().enumerate() {
-        *w = mix(position + i as u64 ^ salt);
+        *w = mix((position + i as u64) ^ salt);
     }
 }
 
@@ -653,7 +664,7 @@ mod tests {
         fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
             let end = offset + buf.len() as u64;
             assert!(end <= self.size, "read past the end");
-            assert!(offset % 512 == 0 && buf.len() % 512 == 0, "unaligned read");
+            assert!(offset.is_multiple_of(512) && buf.len().is_multiple_of(512), "unaligned read");
             let n = self.reads.fetch_add(1, Ordering::Relaxed);
             if self.dies_after.is_some_and(|d| n >= d) {
                 return Err(io::Error::other("device gone"));

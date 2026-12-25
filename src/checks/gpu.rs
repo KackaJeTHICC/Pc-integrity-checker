@@ -258,7 +258,7 @@ pub fn test_memory(
                 gpu.submit(|e| Gpu::dispatch(e, &verify, v, *x, *y));
             }
             gpu.submit(|e| e.copy_buffer_to_buffer(&results, 0, &staging, 0, 144));
-            let words: Vec<u32> = gpu.read(&staging, |b| bytemuck::pod_collect_to_vec(b))?;
+            let words: Vec<u32> = gpu.read(&staging, bytemuck::pod_collect_to_vec)?;
             r.errors += words[0] as u64;
             r.bits |= words[1];
             for slot in words[4..].chunks_exact(4).filter(|s| s[3] == 1) {
@@ -350,8 +350,8 @@ impl Check for VideoMemoryTest {
             let time = Duration::from_secs(ctx.opts.gpu_seconds);
             let r = test_memory(gpu, target, time, &|| ctx.cancelled(), &|f, m| ctx.progress(f * 0.9, format!("{name}: {m}")), None)?;
             covered.push(match dedicated {
-                Some(d) => format!("{name}: {} of {}, {} full passes", bytes(r.tested), bytes(d), r.passes),
-                None => format!("{name}: {}, {} full passes", bytes(r.tested), r.passes),
+                Some(d) => format!("{name}: {} of {}, {}", bytes(r.tested), bytes(d), plural(r.passes as usize, "full pass", "full passes")),
+                None => format!("{name}: {}, {}", bytes(r.tested), plural(r.passes as usize, "full pass", "full passes")),
             });
             if r.errors > 0 {
                 let samples: Vec<String> = r.samples.iter().map(|s| format!("word {:#x}: wrote {:08x}, read {:08x}", s[0], s[1], s[2])).collect();
@@ -620,7 +620,7 @@ impl Check for CombinedLoad {
                         let (Ok(f), Some(mut buf)) = (DirectFile::open_drive(&d.path), LockedMem::new(1 << 20)) else { return };
                         let mut n = 0;
                         while !stop() && errors.load(Ordering::Relaxed) < 20 {
-                            match f.read_at(buf.bytes(), mix(n) % (d.size >> 20).max(1) << 20) {
+                            match f.read_at(buf.bytes(), (mix(n) % (d.size >> 20).max(1)) << 20) {
                                 Ok(len) => read.fetch_add(len as u64, Ordering::Relaxed),
                                 Err(_) => errors.fetch_add(1, Ordering::Relaxed),
                             };

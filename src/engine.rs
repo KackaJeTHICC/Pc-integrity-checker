@@ -148,6 +148,8 @@ impl Run {
 }
 
 fn run_all(checks: &[Arc<dyn Check>], ctx: &Ctx, journal: Option<PathBuf>) -> RunReport {
+    // A guard on Windows, nothing on systems that need no such call.
+    #[allow(clippy::let_unit_value)]
     let _awake = platform::keep_awake();
     let mut report = RunReport {
         app_version: env!("CARGO_PKG_VERSION").into(),
@@ -245,6 +247,7 @@ impl Heartbeat {
             running: Some(Running {
                 id: check.id().into(),
                 name: check.name().into(),
+                category: check.category(),
                 message: "Starting".into(),
                 since: Local::now(),
             }),

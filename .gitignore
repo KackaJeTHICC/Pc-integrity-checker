@@ -1,2 +1,21 @@
-target/
-/reports/
+# Build output
+/target/
+
+# Reports and crash journals made by the app
+pc-check-*.html
+pc-check-*.json
+/report.html
+/report.json
+run-in-progress.json
+
+# Leftovers of an interrupted free-space write test
+pc-integrity-checker-write-test/
+
+# Editors and systems
+.idea/
+.vscode/
+*.pdb
+*.swp
+Thumbs.db
+desktop.ini
+.DS_Store
