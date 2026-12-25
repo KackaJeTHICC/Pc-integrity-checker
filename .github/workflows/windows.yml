@@ -1,0 +1,42 @@
+name: Windows
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: windows-${{ hashFiles('Cargo.lock') }}
+      - run: cargo build --release --locked
+      - run: cargo test --release --locked
+      - name: Run the short checks on this machine
+        shell: pwsh
+        run: |
+          $list = "overview,ram-modules,history,devices,pcie,displays,battery,network,clock,security,services,drivers,apps,volumes,drive-health,drive-speed,ram-speed,cpu-cores,cpu-load,ram-test,gpu-memory,gpu-load,combined-load,drive-write,drive-surface"
+          ./target/release/pcic-cli.exe --only $list --set software_gpu=true --set cpu_seconds=20 --set cpu_core_seconds=2 --set gpu_seconds=10 --set combined_seconds=20 --set ram_percent=50 --set ram_fade_seconds=1 --set surface_percent=1 --set write_test_gb=1 --html report.html --json report.json
+          # Findings about the build machine are expected. Only a crash is not.
+          if ($LASTEXITCODE -gt 2) { exit 1 } else { exit 0 }
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: pc-integrity-checker
+          path: |
+            target/release/pc-integrity-checker.exe
+            target/release/pcic-cli.exe
+            report.html
+            report.json

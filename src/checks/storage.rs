@@ -1,0 +1,765 @@
+//! Drive checks: full surface read, health data, free-space write test, speed.
+//!
+//! Nothing here ever opens a drive for writing. The write test only creates new
+//! files in free space and deletes them again.
+
+use crate::engine::{Check, Ctx, DriveMap, Tile};
+use crate::model::*;
+use crate::platform::{self, DirectFile, Drive, LockedMem, smart};
+use crate::util::{bytes, duration, mix, plural};
+use std::io;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::{Duration, Instant};
+
+const BLOCK: u64 = 4 << 20;
+const TILES: usize = 1200;
+/// Give up on a drive after this many bad spots. More reads only hurt it.
+const MAX_BAD: usize = 200;
+
+/// Where the surface test reads from. Real drives and test doubles.
+pub trait Source: Sync {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize>;
+}
+
+impl Source for DirectFile {
+    fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+        DirectFile::read_at(self, buf, offset)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct BadSpot {
+    pub offset: u64,
+    pub len: u64,
+    /// Readable after all, but only on a later try.
+    pub recovered: bool,
+    pub error: String,
+}
+
+#[derive(Default, Debug)]
+pub struct Surface {
+    pub read: u64,
+    pub bad: Vec<BadSpot>,
+    /// Offsets that were slow twice in a row, with the time of the second read.
+    pub slow: Vec<(u64, Duration)>,
+    pub gave_up: bool,
+    pub gone: bool,
+    /// Throughput of each finished tile in bytes per second.
+    pub speeds: Vec<f64>,
+}
+
+/// Block offsets to read: all of them, or an even sample that always includes
+/// the first and last blocks, where partition tables live.
+fn blocks(size: u64, percent: u32) -> Vec<u64> {
+    let all = size.div_ceil(BLOCK);
+    if percent >= 100 || all <= 64 {
+        return (0..all).collect();
+    }
+    let want = (all * percent as u64 / 100).max(64);
+    (0..want).map(|i| (i as u128 * (all - 1) as u128 / (want - 1) as u128) as u64).collect()
+}
+
+/// Finds the exact unreadable sectors inside a failed range.
+fn narrow(src: &dyn Source, buf: &mut [u8], offset: u64, len: u64, sector: u64, found: &mut Vec<BadSpot>, stop: &dyn Fn() -> bool) {
+    if stop() || found.len() >= MAX_BAD {
+        return;
+    }
+    let mut last = String::new();
+    // Bigger pieces get one try, single sectors get three.
+    let tries = if len <= sector { 3 } else { 1 };
+    for attempt in 0..tries {
+        match src.read_at(&mut buf[..len as usize], offset) {
+            Ok(n) if n as u64 == len => {
+                if attempt > 0 {
+                    found.push(BadSpot { offset, len, recovered: true, error: last });
+                }
+                return;
+            }
+            Ok(n) => last = format!("only {n} of {len} bytes returned"),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    if len <= sector {
+        found.push(BadSpot { offset, len, recovered: false, error: last });
+        return;
+    }
+    // Split into 8, but never below one sector.
+    let piece = (len / 8).max(sector).next_multiple_of(sector);
+    let mut at = 0;
+    while at < len {
+        narrow(src, buf, offset + at, piece.min(len - at), sector, found, stop);
+        at += piece;
+    }
+}
+
+pub fn scan(
+    src: &dyn Source,
+    size: u64,
+    sector: u64,
+    percent: u32,
+    workers: usize,
+    slow_after: Duration,
+    stop: &(dyn Fn() -> bool + Sync),
+    tick: &(dyn Fn(u64, usize, Tile) + Sync),
+) -> Surface {
+    let list = blocks(size, percent);
+    let next = AtomicU64::new(0);
+    let halt = AtomicBool::new(false);
+    let out = Mutex::new(Surface::default());
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let Some(mut mem) = LockedMem::new(BLOCK as usize) else { return };
+                let buf = mem.bytes();
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed) as usize;
+                    let Some(block) = list.get(i) else { break };
+                    if stop() || halt.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let offset = block * BLOCK;
+                    let len = BLOCK.min(size - offset);
+                    let begin = Instant::now();
+                    let read = src.read_at(&mut buf[..len as usize], offset);
+                    let mut took = begin.elapsed();
+                    let mut tile = Tile::Good;
+                    let mut found = vec![];
+                    match read {
+                        Ok(n) if n as u64 == len => {
+                            if took > slow_after {
+                                // Other programs cause one slow read. A weak
+                                // spot is slow again.
+                                let again = Instant::now();
+                                let _ = src.read_at(&mut buf[..len as usize], offset);
+                                took = again.elapsed();
+                                if took > slow_after {
+                                    tile = Tile::Slow;
+                                }
+                            }
+                        }
+                        _ => {
+                            tile = Tile::Bad;
+                            narrow(src, buf, offset, len, sector, &mut found, stop);
+                            if found.is_empty() {
+                                found.push(BadSpot {
+                                    offset,
+                                    len,
+                                    recovered: true,
+                                    error: read.err().map_or("short read".into(), |e| e.to_string()),
+                                });
+                            }
+                        }
+                    }
+                    let done = {
+                        let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
+                        o.read += len;
+                        if tile == Tile::Slow {
+                            o.slow.push((offset, took));
+                        }
+                        // A whole block without one readable sector, twice, means
+                        // the drive dropped off, not that it has bad sectors.
+                        let dead = found.iter().filter(|b| !b.recovered).map(|b| b.len).sum::<u64>();
+                        if (dead >= len || found.len() >= MAX_BAD) && src.read_at(&mut buf[..sector as usize], 0).is_err() {
+                            o.gone = true;
+                            halt.store(true, Ordering::Relaxed);
+                        }
+                        o.bad.append(&mut found);
+                        if o.bad.len() >= MAX_BAD {
+                            o.gave_up = true;
+                            halt.store(true, Ordering::Relaxed);
+                        }
+                        if tile == Tile::Good {
+                            o.speeds.push(len as f64 / took.as_secs_f64().max(1e-9));
+                        }
+                        o.read
+                    };
+                    tick(done, (offset as u128 * TILES as u128 / size as u128) as usize, tile);
+                }
+            });
+        }
+    });
+    let mut o = out.into_inner().unwrap_or_else(|e| e.into_inner());
+    o.bad.sort_by_key(|b| b.offset);
+    o.slow.sort_by_key(|s| s.0);
+    o
+}
+
+fn chosen(ctx: &Ctx) -> Vec<Drive> {
+    platform::drives().into_iter().filter(|d| !ctx.opts.skip_drives.contains(&d.path)).collect()
+}
+
+fn admin_note(out: &mut Outcome) -> bool {
+    if platform::is_admin() {
+        return true;
+    }
+    out.advise(Status::Unknown, "Raw drive access needs administrator rights", "", "Start the app as administrator.");
+    false
+}
+
+pub struct SurfaceTest;
+
+impl Check for SurfaceTest {
+    fn id(&self) -> &'static str {
+        "drive-surface"
+    }
+    fn name(&self) -> &'static str {
+        "Drive surface read"
+    }
+    fn category(&self) -> Category {
+        Category::Storage
+    }
+    fn about(&self) -> &'static str {
+        "Reads the drives directly, sector by sector, and pins down every spot that fails or is slow. Deep mode reads all of every drive, empty space included. Read-only, so your files are never at risk."
+    }
+    fn heavy(&self) -> bool {
+        true
+    }
+
+    fn run(&self, ctx: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
+        if !admin_note(out) {
+            return Ok(());
+        }
+        let drives = chosen(ctx);
+        anyhow::ensure!(!drives.is_empty(), "No drives to test.");
+        let percent = ctx.opts.surface_percent.clamp(1, 100);
+        let mut covered = vec![];
+        for (n, d) in drives.iter().enumerate() {
+            if ctx.cancelled() {
+                break;
+            }
+            let name = d.label();
+            let source = match DirectFile::open_drive(&d.path) {
+                Ok(f) => f,
+                Err(e) => {
+                    out.add(Status::Unknown, format!("Could not open {name}"), e.to_string());
+                    continue;
+                }
+            };
+            ctx.log(format!("Reading {name}"));
+            ctx.set_map(Some(DriveMap { title: name.clone(), tiles: vec![Tile::Untouched; TILES] }));
+            let before = platform::smart(d);
+            let workers = if d.rotational || d.bus == "USB" { 1 } else { 4 };
+            let slow = Duration::from_millis(if d.rotational { 1000 } else { 700 });
+            let goal = blocks(d.size, percent).len() as u64 * BLOCK;
+            let begin = Instant::now();
+            let s = scan(&source, d.size, d.sector.max(512) as u64, percent, workers, slow, &|| ctx.cancelled(), &|done, tile, state| {
+                let part = (done as f64 / goal as f64).min(1.0);
+                let time = begin.elapsed().as_secs_f64();
+                let rate = done as f64 / time.max(0.001);
+                ctx.set_tile(tile, state);
+                ctx.progress(
+                    (n as f64 + part) / drives.len() as f64,
+                    format!("{name}: {:.1}%, {}/s, {} left", part * 100.0, bytes(rate as u64), duration(time / part.max(1e-6) - time)),
+                );
+            });
+            covered.push(format!("{}: {} of {}", d.model, bytes(s.read.min(d.size)), bytes(d.size)));
+            describe(&name, d, &s, out);
+            if let (Some(a), Some(b)) = (before, platform::smart(d)) {
+                smart::judge_change(&name, &a, &b, out);
+            }
+            out.fact(
+                &d.model,
+                format!("{} read in {}", bytes(s.read.min(d.size)), duration(begin.elapsed().as_secs_f64())),
+            );
+        }
+        out.coverage = Some(covered.join("; "));
+        if percent < 100 {
+            out.add(
+                Status::Info,
+                format!("Only a {percent}% sample was read"),
+                "A sample finds a drive that is failing broadly, not a few bad sectors. Run deep mode to read all of it.",
+            );
+        }
+        Ok(())
+    }
+}
+
+fn describe(name: &str, d: &Drive, s: &Surface, out: &mut Outcome) {
+    let hard: Vec<_> = s.bad.iter().filter(|b| !b.recovered).collect();
+    if s.gone {
+        out.advise(
+            Status::Fail,
+            format!("{name} stopped responding during the read"),
+            format!("After {}.", bytes(s.read)),
+            "Check its cable, slot and power first. If it happens again, back up what you can and replace it.",
+        );
+        return;
+    }
+    if !hard.is_empty() {
+        let list: Vec<String> = hard.iter().take(20).map(|b| format!("sector {} ({})", b.offset / d.sector as u64, b.error)).collect();
+        out.advise(
+            Status::Fail,
+            format!("{name} has {}{}", plural(hard.len(), "unreadable sector", "unreadable sectors"), if s.gave_up { " or more" } else { "" }),
+            format!("{}{}", list.join("\n"), if s.gave_up { "\nStopped early so the test doesn't wear out a dying drive." } else { "" }),
+            "Back up this drive now, before anything else. Files on these sectors are already damaged. Then replace the drive.",
+        );
+    }
+    let soft = s.bad.len() - hard.len();
+    if soft > 0 {
+        out.advise(
+            Status::Warn,
+            format!("{name} needed several tries at {}", plural(soft, "spot", "spots")),
+            "The data came back in the end.",
+            "Back up this drive and check the cable. Spots like these often become unreadable.",
+        );
+    }
+    if !s.slow.is_empty() {
+        let worst = s.slow.iter().map(|x| x.1).max().unwrap_or_default();
+        let many = s.slow.len() as u64 * BLOCK * 200 > s.read; // over 0.5%
+        out.add(
+            if many || d.rotational { Status::Warn } else { Status::Info },
+            format!("{name} was slow twice in a row at {}", plural(s.slow.len(), "spot", "spots")),
+            format!("The slowest 4 MB took {} ms. Weak areas do this, but so does a drive busy with other work.", worst.as_millis()),
+        );
+    }
+    if s.bad.is_empty() && s.read > 0 {
+        out.add(Status::Pass, format!("{name}: no read errors in {}", bytes(s.read.min(d.size))), "");
+    }
+}
+
+pub struct DriveHealth;
+
+impl Check for DriveHealth {
+    fn id(&self) -> &'static str {
+        "drive-health"
+    }
+    fn name(&self) -> &'static str {
+        "Drive health data"
+    }
+    fn category(&self) -> Category {
+        Category::Storage
+    }
+    fn about(&self) -> &'static str {
+        "Reads what each drive records about itself: wear, bad sectors, media errors, temperature. Many USB enclosures hide this. A clean record alone proves little, which is why the surface read exists."
+    }
+
+    fn run(&self, ctx: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
+        if !admin_note(out) {
+            return Ok(());
+        }
+        let drives = chosen(ctx);
+        anyhow::ensure!(!drives.is_empty(), "No drives found.");
+        for d in &drives {
+            match platform::smart(d) {
+                Some(h) => {
+                    smart::facts(&h, &d.label(), out);
+                    smart::judge(&d.label(), &h, d.rotational, out);
+                }
+                None => out.add(Status::Unknown, format!("{} gives no health data", d.label()), "Common for USB, RAID and virtual drives."),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Deletes the test folder when the test ends, however it ends.
+struct Scratch(PathBuf);
+
+const SCRATCH: &str = "pc-integrity-checker-write-test";
+
+impl Scratch {
+    fn new(root: &std::path::Path) -> io::Result<Self> {
+        let dir = root.join(SCRATCH);
+        // Leftovers from a run that crashed. Only files this test names.
+        clean(&dir);
+        std::fs::create_dir_all(&dir)?;
+        Ok(Scratch(dir))
+    }
+}
+
+fn clean(dir: &std::path::Path) {
+    for f in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        let name = f.file_name().to_string_lossy().into_owned();
+        if name.starts_with("block-") && name.ends_with(".tmp") {
+            let _ = std::fs::remove_file(f.path());
+        }
+    }
+    let _ = std::fs::remove_dir(dir);
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        clean(&self.0);
+    }
+}
+
+fn stamp(buf: &mut [u64], position: u64, salt: u64) {
+    for (i, w) in buf.iter_mut().enumerate() {
+        *w = mix(position + i as u64 ^ salt);
+    }
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct WriteResult {
+    pub written: u64,
+    pub verified: u64,
+    /// Offsets of 4 MB blocks that came back different.
+    pub wrong: Vec<u64>,
+    pub errors: Vec<String>,
+}
+
+/// Fills new files with known data, drops caches, and reads everything back.
+/// `spoil` lets a test damage the data in between.
+pub fn write_test(
+    dir: &std::path::Path,
+    total: u64,
+    stop: &dyn Fn() -> bool,
+    tick: &dyn Fn(f64, &str),
+    spoil: &dyn Fn(&std::path::Path),
+) -> io::Result<WriteResult> {
+    const FILE: u64 = 1 << 30;
+    let mut r = WriteResult::default();
+    let mut mem = LockedMem::new(BLOCK as usize).ok_or_else(|| io::Error::other("out of memory"))?;
+    let salt = mix(std::process::id() as u64 ^ total);
+    let mut files = vec![];
+    let mut at = 0;
+    'write: while at < total {
+        let path = dir.join(format!("block-{}.tmp", files.len()));
+        let file = DirectFile::create_new(&path)?;
+        let len = FILE.min(total - at);
+        let mut pos = 0;
+        while pos < len {
+            if stop() {
+                break 'write;
+            }
+            stamp(mem.words(), (at + pos) / 8, salt);
+            if let Err(e) = file.write_all_at(mem.bytes(), pos) {
+                r.errors.push(format!("Writing at {}: {e}", bytes(at + pos)));
+                break;
+            }
+            pos += BLOCK;
+            r.written += BLOCK;
+            tick((at + pos) as f64 / total as f64 / 2.0, "writing");
+        }
+        if let Err(e) = file.flush() {
+            r.errors.push(format!("Flushing: {e}"));
+        }
+        files.push((path, file, at, pos));
+        at += len;
+        if !r.errors.is_empty() {
+            break;
+        }
+    }
+    let mut want = vec![0u64; BLOCK as usize / 8];
+    for (path, file, start, len) in &files {
+        spoil(path);
+        let mut pos = 0;
+        while pos < *len && !stop() {
+            mem.bytes().fill(0);
+            match file.read_at(mem.bytes(), pos) {
+                Ok(n) if n as u64 == BLOCK => {
+                    stamp(&mut want, (start + pos) / 8, salt);
+                    if mem.words() != want.as_slice() {
+                        r.wrong.push(start + pos);
+                    }
+                }
+                Ok(n) => r.errors.push(format!("Reading at {}: only {n} bytes", bytes(start + pos))),
+                Err(e) => r.errors.push(format!("Reading at {}: {e}", bytes(start + pos))),
+            }
+            r.verified += BLOCK;
+            pos += BLOCK;
+            tick(0.5 + r.verified as f64 / total as f64 / 2.0, "reading back");
+        }
+    }
+    Ok(r)
+}
+
+pub struct FreeSpaceTest;
+
+impl Check for FreeSpaceTest {
+    fn id(&self) -> &'static str {
+        "drive-write"
+    }
+    fn name(&self) -> &'static str {
+        "Free-space write test"
+    }
+    fn category(&self) -> Category {
+        Category::Storage
+    }
+    fn about(&self) -> &'static str {
+        "Writes known data into free space, reads it back and compares every byte, then deletes it. Catches drives that corrupt data silently or lie about their size. Uses a little of an SSD's write life."
+    }
+    fn heavy(&self) -> bool {
+        true
+    }
+
+    fn run(&self, ctx: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
+        let gb = ctx.opts.write_test_gb;
+        if gb == 0 {
+            out.add(Status::Skipped, "Turned off", "Set how much to write in the options to use it.");
+            return Ok(());
+        }
+        let volumes = platform::volumes();
+        anyhow::ensure!(!volumes.is_empty(), "No writable volumes found.");
+        let mut covered = vec![];
+        for (n, v) in volumes.iter().enumerate() {
+            if ctx.cancelled() {
+                break;
+            }
+            // Always leave room for the system to breathe.
+            let keep = (v.total / 20).max(5 << 30);
+            let size = (gb << 30).min(v.free.saturating_sub(keep)) / BLOCK * BLOCK;
+            if size < 256 << 20 {
+                out.add(Status::Skipped, format!("{}: not enough free space", v.label), "");
+                continue;
+            }
+            let begin = Instant::now();
+            let run = Scratch::new(&v.root).and_then(|dir| {
+                write_test(
+                    &dir.0,
+                    size,
+                    &|| ctx.cancelled(),
+                    &|f, what| ctx.progress((n as f64 + f) / volumes.len() as f64, format!("{}: {what} {}", v.label, bytes(size))),
+                    &|_| {},
+                )
+            });
+            let r = match run {
+                Ok(r) => r,
+                Err(e) => {
+                    out.add(Status::Unknown, format!("Could not test {}", v.label), e.to_string());
+                    continue;
+                }
+            };
+            covered.push(format!("{}: {}", v.label, bytes(r.verified)));
+            out.fact(&v.label, format!("{} written and read back in {}", bytes(r.verified), duration(begin.elapsed().as_secs_f64())));
+            if !r.wrong.is_empty() {
+                out.advise(
+                    Status::Fail,
+                    format!("{} returned different data than was written", v.label),
+                    format!("{} of 4 MB came back wrong, with no error from the drive.", plural(r.wrong.len(), "block", "blocks")),
+                    "Stop storing anything important on it. Run the RAM test as well, because bad RAM causes this too. If RAM passes, replace the drive.",
+                );
+            }
+            if !r.errors.is_empty() {
+                out.advise(Status::Fail, format!("{} failed while being written or read", v.label), r.errors.iter().take(10).cloned().collect::<Vec<_>>().join("\n"), "Back up this drive.");
+            }
+            if r.wrong.is_empty() && r.errors.is_empty() && !ctx.cancelled() {
+                out.add(Status::Pass, format!("{}: {} written, read back and identical", v.label, bytes(r.verified)), "");
+            }
+        }
+        out.coverage = Some(covered.join("; "));
+        Ok(())
+    }
+}
+
+pub struct DriveSpeed;
+
+impl Check for DriveSpeed {
+    fn id(&self) -> &'static str {
+        "drive-speed"
+    }
+    fn name(&self) -> &'static str {
+        "Drive read speed"
+    }
+    fn category(&self) -> Category {
+        Category::Storage
+    }
+    fn about(&self) -> &'static str {
+        "Measures long reads and small random reads on each drive and compares them with what that type of drive should manage at the least."
+    }
+
+    fn run(&self, ctx: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
+        if !admin_note(out) {
+            return Ok(());
+        }
+        let drives = chosen(ctx);
+        anyhow::ensure!(!drives.is_empty(), "No drives found.");
+        for (n, d) in drives.iter().enumerate() {
+            ctx.progress(n as f64 / drives.len() as f64, d.label());
+            let file = match DirectFile::open_drive(&d.path) {
+                Ok(f) => f,
+                Err(e) => {
+                    out.add(Status::Unknown, format!("Could not open {}", d.label()), e.to_string());
+                    continue;
+                }
+            };
+            let time = Duration::from_secs(3);
+            let threads = if d.rotational { 1 } else { 4 };
+            let long = measure(&file, d.size, BLOCK, threads, time, false);
+            let small = measure(&file, d.size, 4096.max(d.sector as u64), 1, time, true);
+            let ms = 1000.0 * 4096.0 / small.max(1.0);
+            out.fact(d.label(), format!("{}/s long reads, {ms:.2} ms per small random read", bytes(long as u64)));
+            let mb = long / 1e6;
+            let floor = match (d.bus.as_str(), d.rotational) {
+                ("NVMe", _) => 800.0,
+                ("SATA", false) => 200.0,
+                ("SATA", true) => 60.0,
+                _ => 0.0,
+            };
+            if mb < floor {
+                out.advise(
+                    Status::Warn,
+                    format!("{} reads at only {mb:.0} MB/s", d.label()),
+                    format!("Even an old drive of this type should pass {floor:.0} MB/s."),
+                    "Check which slot or port it uses, that it isn't overheating, and that nothing else was using it during the test.",
+                );
+            } else {
+                out.add(Status::Pass, format!("{} reads at {mb:.0} MB/s", d.label()), "");
+            }
+        }
+        Ok(())
+    }
+}
+
+fn measure(src: &dyn Source, size: u64, block: u64, threads: usize, time: Duration, random: bool) -> f64 {
+    let total = AtomicU64::new(0);
+    let next = AtomicU64::new(0);
+    let slots = (size / block).max(1);
+    let begin = Instant::now();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                let Some(mut mem) = LockedMem::new(block as usize) else { return };
+                while begin.elapsed() < time {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let slot = if random { mix(i) % slots } else { (slots / 3 + i) % slots };
+                    if let Ok(n) = src.read_at(mem.bytes(), slot * block) {
+                        total.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                }
+            });
+        }
+    });
+    total.load(Ordering::Relaxed) as f64 / begin.elapsed().as_secs_f64()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A drive in memory with faults at chosen sectors.
+    struct Fake {
+        size: u64,
+        bad: Vec<u64>,
+        flaky: Mutex<Vec<u64>>,
+        slow: Option<u64>,
+        dies_after: Option<u64>,
+        reads: AtomicU64,
+        seen: Mutex<std::collections::BTreeSet<u64>>,
+    }
+
+    impl Fake {
+        fn new(size: u64) -> Self {
+            Fake { size, bad: vec![], flaky: Mutex::default(), slow: None, dies_after: None, reads: AtomicU64::new(0), seen: Mutex::default() }
+        }
+        fn scan(&self, percent: u32) -> Surface {
+            scan(self, self.size, 512, percent, 3, Duration::from_millis(30), &|| false, &|_, _, _| {})
+        }
+    }
+
+    impl Source for Fake {
+        fn read_at(&self, buf: &mut [u8], offset: u64) -> io::Result<usize> {
+            let end = offset + buf.len() as u64;
+            assert!(end <= self.size, "read past the end");
+            assert!(offset % 512 == 0 && buf.len() % 512 == 0, "unaligned read");
+            let n = self.reads.fetch_add(1, Ordering::Relaxed);
+            if self.dies_after.is_some_and(|d| n >= d) {
+                return Err(io::Error::other("device gone"));
+            }
+            self.seen.lock().unwrap().insert(offset);
+            let hit = |s: &u64| s * 512 >= offset && s * 512 < end;
+            if self.slow.as_ref().is_some_and(hit) {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            if self.bad.iter().any(hit) {
+                return Err(io::Error::other("CRC error"));
+            }
+            let mut flaky = self.flaky.lock().unwrap();
+            if buf.len() == 512 || !flaky.iter().any(hit) {
+                if let Some(i) = flaky.iter().position(hit) {
+                    flaky.remove(i);
+                    return Err(io::Error::other("CRC error"));
+                }
+                return Ok(buf.len());
+            }
+            Err(io::Error::other("CRC error"))
+        }
+    }
+
+    #[test]
+    fn a_full_scan_touches_every_block_including_a_short_tail() {
+        let d = Fake::new(10 * BLOCK + 1536);
+        let s = d.scan(100);
+        assert_eq!(s.read, d.size);
+        assert!(s.bad.is_empty() && !s.gave_up);
+        assert_eq!(d.seen.lock().unwrap().len(), 11);
+    }
+
+    #[test]
+    fn bad_sectors_are_located_exactly() {
+        let mut d = Fake::new(8 * BLOCK);
+        d.bad = vec![0, 9001, 9002, 8 * BLOCK / 512 - 1];
+        let s = d.scan(100);
+        let at: Vec<u64> = s.bad.iter().filter(|b| !b.recovered).map(|b| b.offset / 512).collect();
+        assert_eq!(at, d.bad);
+        assert!(s.bad.iter().all(|b| b.len == 512));
+    }
+
+    #[test]
+    fn a_sector_that_reads_on_retry_is_a_warning_not_a_failure() {
+        let d = Fake::new(4 * BLOCK);
+        d.flaky.lock().unwrap().push(5000);
+        let s = d.scan(100);
+        assert_eq!(s.bad.len(), 1);
+        assert!(s.bad[0].recovered);
+        assert_eq!(s.bad[0].offset, 5000 * 512);
+    }
+
+    #[test]
+    fn slow_spots_are_reported() {
+        let mut d = Fake::new(4 * BLOCK);
+        d.slow = Some(BLOCK / 512 + 3);
+        let s = d.scan(100);
+        assert_eq!(s.slow.iter().map(|x| x.0).collect::<Vec<_>>(), [BLOCK]);
+    }
+
+    #[test]
+    fn a_dying_drive_is_left_alone_after_enough_errors() {
+        let mut d = Fake::new(8 * BLOCK);
+        d.bad = (1000..3000).collect();
+        let s = d.scan(100);
+        assert!(s.gave_up && !s.gone);
+        assert!(s.bad.len() < MAX_BAD + 10);
+    }
+
+    #[test]
+    fn a_vanished_drive_is_not_mistaken_for_bad_sectors() {
+        let mut d = Fake::new(64 * BLOCK);
+        d.dies_after = Some(5);
+        assert!(d.scan(100).gone);
+    }
+
+    #[test]
+    fn a_sample_covers_both_ends() {
+        let b = blocks(1000 * BLOCK, 10);
+        assert_eq!((b[0], *b.last().unwrap(), b.len()), (0, 999, 100));
+        assert_eq!(blocks(10 * BLOCK, 1).len(), 10);
+    }
+
+    #[test]
+    fn write_test_finds_silent_corruption_and_cleans_up() {
+        let root = std::env::temp_dir().join(format!("pcic-w-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        {
+            let dir = Scratch::new(&root).unwrap();
+            let r = write_test(&dir.0, 4 * BLOCK, &|| false, &|_, _| {}, &|_| {}).unwrap();
+            assert_eq!((r.verified, r.wrong.len(), r.errors.len()), (4 * BLOCK, 0, 0));
+        }
+        {
+            let dir = Scratch::new(&root).unwrap();
+            let r = write_test(&dir.0, 4 * BLOCK, &|| false, &|_, _| {}, &|p| {
+                use std::io::{Seek, Write};
+                let mut f = std::fs::OpenOptions::new().write(true).open(p).unwrap();
+                f.seek(io::SeekFrom::Start(BLOCK * 2 + 77)).unwrap();
+                f.write_all(&[0xEE; 3]).unwrap();
+                f.sync_all().unwrap();
+            })
+            .unwrap();
+            assert_eq!(r.wrong, [2 * BLOCK]);
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0, "nothing may be left behind");
+        std::fs::remove_dir(&root).unwrap();
+    }
+}
