@@ -5,6 +5,7 @@ mod disk;
 mod net;
 mod pnp;
 mod query;
+mod usb;
 
 pub use checks::checks;
 pub use disk::{DirectFile, drives, smart, volumes};
@@ -16,9 +17,8 @@ use std::io;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
@@ -51,6 +51,18 @@ pub fn data_dir() -> PathBuf {
 }
 
 pub fn documents_dir() -> PathBuf {
+    // OneDrive often moves this folder, so ask where it really is.
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{FOLDERID_Documents, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
+    if let Ok(p) = unsafe { SHGetKnownFolderPath(&FOLDERID_Documents, KF_FLAG_DEFAULT, None) } {
+        let path = unsafe { p.to_string() }.map(PathBuf::from);
+        unsafe { CoTaskMemFree(Some(p.0 as *const _)) };
+        if let Ok(path) = path
+            && path.is_dir()
+        {
+            return path;
+        }
+    }
     let home = env_dir("USERPROFILE");
     let documents = home.join("Documents");
     if documents.is_dir() { documents } else { home }
@@ -94,7 +106,7 @@ pub fn hardware_errors_since(since: DateTime<Local>) -> Vec<(String, usize)> {
     std::thread::sleep(Duration::from_millis(500));
     let mut found: Vec<(String, usize)> = vec![];
     for e in query::hardware_events(since).unwrap_or_default() {
-        if let Some((text, weight)) = parse::meaning(&e.provider, e.id)
+        if let Some((text, weight)) = e.meaning()
             && weight > parse::Weight::Note
         {
             match found.iter_mut().find(|f| f.0 == text) {
@@ -235,41 +247,12 @@ pub fn play_wav(wav: &'static [u8]) -> bool {
     unsafe { PlaySoundW(PCWSTR(wav.as_ptr() as *const u16), None, SND_MEMORY | SND_ASYNC).as_bool() }
 }
 
-/// Repeats `sample` on its own thread until stopped.
-struct Sampler<T> {
-    stop: Arc<AtomicBool>,
-    thread: std::thread::JoinHandle<T>,
-}
-
-impl<T: Send + 'static> Sampler<T> {
-    fn start(body: impl FnOnce(&dyn Fn(Duration) -> bool) -> T + Send + 'static) -> Self {
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = stop.clone();
-        let thread = std::thread::spawn(move || {
-            // Waits, and says if sampling should go on.
-            body(&|time| {
-                let end = std::time::Instant::now() + time;
-                while std::time::Instant::now() < end && !flag.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(50));
-                }
-                !flag.load(Ordering::Relaxed)
-            })
-        });
-        Sampler { stop, thread }
-    }
-
-    fn finish(self) -> Option<T> {
-        self.stop.store(true, Ordering::Relaxed);
-        self.thread.join().ok()
-    }
-}
-
 /// Follows the processor clock and any limits the firmware puts on it.
 pub struct LimitWatch(Sampler<Option<String>>);
 
 impl LimitWatch {
     pub fn start() -> Self {
-        LimitWatch(Sampler::start(|wait| {
+        LimitWatch(Sampler::start(|wait: &dyn Fn(Duration) -> bool| {
             use windows::Win32::System::Performance::*;
             unsafe {
                 let mut q = PDH_HQUERY::default();
@@ -312,43 +295,74 @@ impl LimitWatch {
         }))
     }
 
-    pub fn finish(self) -> Option<String> {
+    pub fn finish(mut self) -> Option<String> {
         self.0.finish()?
     }
 }
 
-/// Reads sensors through NVIDIA's own tool, which comes with the driver.
-/// Other vendors offer no such tool.
-pub struct GpuWatch(Sampler<Option<String>>);
-
-impl GpuWatch {
-    pub fn start() -> Self {
-        GpuWatch(Sampler::start(|wait| {
-            let mut peak: Vec<(String, [f64; 3])> = vec![];
-            while wait(Duration::from_secs(2)) {
-                let run = system_tool("nvidia-smi.exe")
-                    .args(["--query-gpu=name,temperature.gpu,power.draw,fan.speed", "--format=csv,noheader,nounits"])
-                    .output()
-                    .ok()?;
-                for line in String::from_utf8_lossy(&run.stdout).lines() {
-                    let f: Vec<&str> = line.split(", ").collect();
-                    let [name, rest @ ..] = &f[..] else { continue };
-                    let v: Vec<f64> = rest.iter().map(|v| v.trim().parse().unwrap_or(0.0)).collect();
-                    if v.len() != 3 {
-                        continue;
-                    }
-                    match peak.iter_mut().find(|p| p.0 == *name) {
-                        Some(p) => (0..3).for_each(|i| p.1[i] = p.1[i].max(v[i])),
-                        None => peak.push((name.to_string(), [v[0], v[1], v[2]])),
-                    }
-                }
+/// Sensors of every card through the graphics driver interface Task Manager
+/// uses. NVIDIA cards are left out when their own library already answers.
+pub fn gpu_sensors(nvidia_done: bool) -> Vec<sensors::Sample> {
+    use windows::Wdk::Graphics::Direct3D::*;
+    use windows::Win32::Graphics::Dxgi::*;
+    let mut list = vec![];
+    unsafe {
+        let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() else { return list };
+        for i in 0.. {
+            let Ok(adapter) = factory.EnumAdapters1(i) else { break };
+            let Ok(desc) = adapter.GetDesc1() else { continue };
+            if desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 != 0 || (nvidia_done && desc.VendorId == 0x10DE) {
+                continue;
             }
-            let text: Vec<String> = peak.iter().map(|(n, v)| format!("{n}: up to {:.0} °C, {:.0} W, fan {:.0}%", v[0], v[1], v[2])).collect();
-            (!text.is_empty()).then(|| text.join("; "))
-        }))
+            let mut open = D3DKMT_OPENADAPTERFROMLUID { AdapterLuid: desc.AdapterLuid, ..Default::default() };
+            if D3DKMTOpenAdapterFromLuid(&mut open).is_err() {
+                continue;
+            }
+            let mut data = D3DKMT_ADAPTER_PERFDATA::default();
+            let mut ask = D3DKMT_QUERYADAPTERINFO {
+                hAdapter: open.hAdapter,
+                Type: KMTQAITYPE_ADAPTERPERFDATA,
+                pPrivateDriverData: &mut data as *mut _ as *mut _,
+                PrivateDriverDataSize: size_of_val(&data) as u32,
+            };
+            let ok = D3DKMTQueryAdapterInfo(&mut ask).is_ok();
+            let _ = D3DKMTCloseAdapter(&D3DKMT_CLOSEADAPTER { hAdapter: open.hAdapter });
+            if !ok {
+                continue;
+            }
+            // Tenths of a unit. Drivers leave what they don't know at zero.
+            let tenths = |v: u32| (v > 0).then_some(v as f64 / 10.0);
+            let name = &desc.Description;
+            list.push(sensors::Sample {
+                key: format!("{:x}-{:x}", desc.AdapterLuid.HighPart, desc.AdapterLuid.LowPart),
+                name: String::from_utf16_lossy(&name[..name.iter().position(|c| *c == 0).unwrap_or(name.len())]),
+                temperature: tenths(data.Temperature),
+                power_percent: tenths(data.Power),
+                fan_rpm: (data.FanRPM > 0).then_some(data.FanRPM as f64),
+                ..Default::default()
+            });
+        }
     }
+    list
+}
 
-    pub fn finish(self) -> Option<String> {
-        self.0.finish()?
+pub fn has_battery() -> bool {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut s = SYSTEM_POWER_STATUS::default();
+    // 128 means no battery, 255 means unknown.
+    unsafe { GetSystemPowerStatus(&mut s) }.is_ok() && s.BatteryFlag & 128 == 0
+}
+
+/// Who restarted the PC on purpose in that time, if anyone did.
+pub fn planned_restart(from: DateTime<Local>, to: DateTime<Local>) -> Option<String> {
+    let inside = |e: &parse::Event| e.time <= to;
+    // Windows writes 1074 when a person or program asks for a restart, and 6006
+    // when the log closes in order. A crash leaves neither.
+    let asked = query::events("Provider[@Name='User32'] and EventID=1074", from, 100).unwrap_or_default();
+    if let Some(e) = asked.iter().find(|e| inside(e)) {
+        let program = e.data.first().map_or("", |d| d.1.as_str());
+        return Some(program.rsplit('\\').next().unwrap_or(program).split(" (").next().unwrap_or("").to_string());
     }
+    let closed = query::events("Provider[@Name='EventLog'] and EventID=6006", from, 100).unwrap_or_default();
+    closed.iter().any(inside).then(String::new)
 }

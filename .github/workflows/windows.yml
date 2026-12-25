@@ -57,7 +57,7 @@ jobs:
         timeout-minutes: 15
         shell: pwsh
         run: |
-          $list = "overview,ram-modules,history,devices,pcie,displays,battery,network,clock,security,services,updates,drivers,apps,drive-health,drive-speed,ram-speed,cpu-cores,cpu-load,ram-test,gpu-memory,gpu-load,combined-load,drive-write,drive-surface"
+          $list = "overview,ram-modules,history,devices,pcie,usb,displays,battery,network,clock,security,services,updates,drivers,apps,drive-health,drive-speed,ram-speed,cpu-cores,cpu-load,ram-test,gpu-memory,gpu-load,combined-load,drive-write,drive-surface"
           ./target/release/pcic-cli.exe --only $list --set software_gpu=true --set cpu_seconds=20 --set cpu_core_seconds=2 --set gpu_seconds=10 --set combined_seconds=20 --set ram_percent=50 --set ram_fade_seconds=1 --set surface_percent=1 --set write_test_gb=1 --html report.html --json report.json
           # Findings about the build machine are expected. Only a crash is not.
           if ($LASTEXITCODE -gt 2) { exit 1 } else { exit 0 }

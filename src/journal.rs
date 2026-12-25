@@ -32,6 +32,8 @@ pub struct Journal {
 pub enum Verdict {
     /// The PC restarted while a check was running.
     PcWentDown,
+    /// Somebody, or Windows Update, restarted the PC in the normal way.
+    Restarted(String),
     /// The PC stayed up, so only the app ended.
     AppEnded,
 }
@@ -55,7 +57,8 @@ impl Journal {
     }
 
     pub fn load(path: &Path) -> Option<Journal> {
-        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+        // A power cut can damage the newest copy, so fall back to the other one.
+        [path.to_path_buf(), path.with_extension("tmp")].iter().find_map(|p| serde_json::from_slice(&std::fs::read(p).ok()?).ok())
     }
 
     pub fn verdict(&self, boot: Option<DateTime<Local>>) -> Verdict {
@@ -78,6 +81,15 @@ impl Journal {
                     "Unless you restarted it yourself, treat this as a failed test. \
                      Remove any overclock, undervolt and XMP/EXPO profile and run the same test again. \
                      If it still dies, suspect the part under test, then the power supply and cooling.",
+                ),
+                Verdict::Restarted(by) => (
+                    Status::Unknown,
+                    format!("The PC was restarted during \"{}\"", running.name),
+                    if by.is_empty() {
+                        "It shut down in order, so this was no crash. Run this check again."
+                    } else {
+                        "A program or person asked for the restart, so this was no crash. Run this check again. Pause Windows Update before a long test."
+                    },
                 ),
                 // The window draws with the same graphics driver, so a driver
                 // crash takes the app with it.
@@ -103,7 +115,10 @@ impl Journal {
                 findings: vec![Finding {
                     status,
                     title,
-                    detail: format!("Last sign of life {when}: {}", running.message),
+                    detail: match verdict {
+                        Verdict::Restarted(by) if !by.is_empty() => format!("Asked for by {by}. Last sign of life {when}: {}", running.message),
+                        _ => format!("Last sign of life {when}: {}", running.message),
+                    },
                     advice: Some(advice.into()),
                 }],
                 facts: vec![],
@@ -125,7 +140,13 @@ pub enum Leftover {
 /// Looks for an interrupted run and clears its journal.
 pub fn leftover(path: &Path) -> Leftover {
     let Some(journal) = Journal::load(path) else { return Leftover::Nothing };
-    let verdict = journal.verdict(crate::platform::boot_time());
+    let boot = crate::platform::boot_time();
+    let mut verdict = journal.verdict(boot);
+    if let (Verdict::PcWentDown, Some(boot)) = (&verdict, boot)
+        && let Some(by) = crate::platform::planned_restart(journal.heartbeat - chrono::Duration::minutes(10), boot)
+    {
+        verdict = Verdict::Restarted(by);
+    }
     let age = Local::now() - journal.heartbeat;
     if verdict == Verdict::AppEnded && age < chrono::Duration::seconds(8) && age > chrono::Duration::seconds(-8) {
         return Leftover::StillRunning;
@@ -136,6 +157,7 @@ pub fn leftover(path: &Path) -> Leftover {
 
 pub fn clear(path: &Path) {
     let _ = std::fs::remove_file(path);
+    let _ = std::fs::remove_file(path.with_extension("tmp"));
 }
 
 #[cfg(test)]
@@ -182,6 +204,25 @@ mod tests {
         let v = j.verdict(Some(j.heartbeat - Duration::hours(5)));
         assert_eq!(v, Verdict::AppEnded);
         assert_eq!(j.into_report(&v).worst(), Status::Unknown);
+    }
+
+    #[test]
+    fn a_planned_restart_is_not_a_failure() {
+        let v = Verdict::Restarted("MoUsoCoreWorker.exe".into());
+        let r = journal().into_report(&v);
+        assert_eq!(r.worst(), Status::Unknown);
+        assert!(r.results[0].findings[0].detail.contains("MoUsoCoreWorker.exe"));
+    }
+
+    #[test]
+    fn a_damaged_journal_falls_back_to_the_other_copy() {
+        let p = std::env::temp_dir().join(format!("pcic-j2-{}.json", std::process::id()));
+        journal().save(&p).unwrap();
+        std::fs::rename(&p, p.with_extension("tmp")).unwrap();
+        std::fs::write(&p, [0u8; 200]).unwrap();
+        assert_eq!(Journal::load(&p).unwrap().running.unwrap().id, "ram");
+        clear(&p);
+        assert!(Journal::load(&p).is_none());
     }
 
     #[test]

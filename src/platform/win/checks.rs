@@ -2,7 +2,7 @@
 //! repairs or changes anything.
 
 use super::super::parse::{self, Weight};
-use super::{disk, env_dir, memory, net, pnp, query, system_tool};
+use super::{disk, env_dir, memory, net, pnp, query, system_tool, usb};
 use crate::engine::{Check, Ctx};
 use crate::model::*;
 use crate::platform::{Memory, volumes};
@@ -49,6 +49,7 @@ pub fn checks() -> Vec<Arc<dyn Check>> {
         Simple { id: "history", name: "Crash and error history", category: System, about: "Searches 90 days of the Windows log for hardware errors, blue screens, sudden power loss, drive resets and graphics driver hangs.", run: history },
         Simple { id: "devices", name: "Devices with problems", category: Devices, about: "Finds devices that failed to start, lack a driver or could not be recognised, USB included.", run: devices },
         Simple { id: "pcie", name: "PCIe links", category: Devices, about: "Compares the lanes and speed each PCIe device uses with what it supports. Devices slow their link when idle, so graphics cards are measured again under load.", run: pcie },
+        Simple { id: "usb", name: "USB speed", category: Devices, about: "Finds USB 3 devices that run at USB 2 speed because of the port, the cable or a hub.", run: usb_speed },
         Simple { id: "displays", name: "Screens", category: Graphics, about: "Checks if each screen runs at the best refresh rate for its resolution.", run: displays },
         Simple { id: "battery", name: "Battery wear", category: Power, about: "Compares what the battery holds today with what it held when new.", run: battery },
         Simple { id: "network", name: "Network", category: Network, about: "Checks link speed, damaged packets, packet loss to your router and to the internet, and name lookup.", run: network },
@@ -89,6 +90,21 @@ fn overview(_: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
     );
     for c in query::cim("SELECT Name, NumberOfCores, NumberOfLogicalProcessors FROM Win32_Processor")? {
         out.fact("Processor", format!("{}, {} cores, {} threads", c.text("Name"), c.text("NumberOfCores"), c.text("NumberOfLogicalProcessors")));
+    }
+    const CPU_KEY: &str = r"HARDWARE\DESCRIPTION\System\CentralProcessor\0";
+    // Eight bytes, with the version in the upper half.
+    let microcode = query::registry_bytes(CPU_KEY, "Update Revision").and_then(|b| Some(u32::from_le_bytes(b.get(4..8)?.try_into().ok()?))).unwrap_or(0);
+    if microcode > 0 {
+        out.fact("CPU microcode", format!("0x{microcode:X}"));
+    }
+    let text = |name| query::registry_text(CPU_KEY, name).unwrap_or_default();
+    if let Some((serious, why)) = parse::cpu_microcode(&text("ProcessorNameString"), &text("Identifier"), microcode) {
+        out.advise(
+            if serious { Status::Warn } else { Status::Info },
+            format!("The CPU runs microcode 0x{microcode:X}, and 0x12F is out"),
+            why,
+            "Install the newest BIOS from the mainboard or PC maker. If the PC already crashes at random, the CPU may be damaged. Intel extended the warranty for these chips.",
+        );
     }
     out.fact("RAM", bytes(memory().total));
     for g in query::cim("SELECT Name, DriverVersion FROM Win32_VideoController")? {
@@ -192,7 +208,7 @@ fn history(ctx: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
     ctx.progress(0.2, "Reading the event log");
     let mut groups: BTreeMap<(std::cmp::Reverse<Weight>, &str), Vec<parse::Event>> = BTreeMap::new();
     for e in query::hardware_events(since)? {
-        if let Some((text, weight)) = parse::meaning(&e.provider, e.id) {
+        if let Some((text, weight)) = e.meaning() {
             groups.entry((std::cmp::Reverse(weight), text)).or_default().push(e);
         }
     }
@@ -236,6 +252,10 @@ fn history(ctx: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
             format!("Last on {}. Holding the power button counts too.", lost.iter().max().unwrap_or(&since).format("%Y-%m-%d %H:%M")),
             "If you didn't cause these, suspect the power supply, overheating or RAM. Run \"Everything at once\".",
         );
+    }
+    let tested = query::events("Provider[@Name='Microsoft-Windows-MemoryDiagnostics-Results'] and (EventID=1101 or EventID=1201)", since, 100).unwrap_or_default();
+    if let Some(e) = tested.first() {
+        out.fact("Restart memory test", format!("found no errors on {}", e.time.format("%Y-%m-%d %H:%M")));
     }
     let dumps = std::fs::read_dir(env_dir("SystemRoot").join("Minidump")).map_or(0, |d| d.flatten().count());
     out.fact("Crash dumps on disk", dumps.to_string());
@@ -294,6 +314,30 @@ fn pcie(_: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
     out.coverage = Some(plural(links.len(), "link", "links"));
     if out.findings.is_empty() {
         out.add(Status::Pass, "Every link runs at full width and speed", "");
+    }
+    Ok(())
+}
+
+fn usb_speed(_: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
+    let ports = usb::ports(&pnp::devices());
+    if ports.is_empty() {
+        out.add(Status::Skipped, "No USB devices found", "");
+        return Ok(());
+    }
+    for p in &ports {
+        out.fact(&p.name, if p.fast { "USB 3 speed" } else if p.able { "USB 2 speed, could do USB 3" } else { "USB 2 speed or less" });
+        if p.able && !p.fast {
+            out.advise(
+                Status::Warn,
+                format!("{} runs at USB 2 speed but can do USB 3", p.name),
+                "That is about ten times slower.",
+                "Plug it straight into a USB 3 port, often blue or marked SS, with its own cable. If it stays slow there, the cable or the port has a bad contact.",
+            );
+        }
+    }
+    out.coverage = Some(plural(ports.len(), "device", "devices"));
+    if out.findings.is_empty() {
+        out.add(Status::Pass, "Every USB device runs as fast as it can", "");
     }
     Ok(())
 }
@@ -428,9 +472,11 @@ fn network(ctx: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
         out.add(Status::Warn, "No network connection", "");
         return Ok(());
     }
-    let router = query::wmi(SPACE, "SELECT NextHop, RouteMetric FROM MSFT_NetRoute WHERE DestinationPrefix = '0.0.0.0/0'")
-        .unwrap_or_default()
-        .iter()
+    // With several ways out, such as cable and Wi-Fi, Windows takes the one with
+    // the lowest cost.
+    let mut routes = query::wmi(SPACE, "SELECT NextHop, RouteMetric, InterfaceMetric FROM MSFT_NetRoute WHERE DestinationPrefix = '0.0.0.0/0'").unwrap_or_default();
+    routes.sort_by_key(|r| r.number("RouteMetric").unwrap_or(0) + r.number("InterfaceMetric").unwrap_or(0));
+    let router = routes.iter()
         .find_map(|r| r.text("NextHop").parse::<std::net::Ipv4Addr>().ok().filter(|a| !a.is_unspecified()));
     let targets = [("your router", router), ("the internet (1.1.1.1)", Some([1, 1, 1, 1].into()))];
     for (n, (name, ip)) in targets.into_iter().enumerate() {
@@ -760,15 +806,24 @@ fn file_systems(ctx: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
         if disk::is_dirty(&v.label).unwrap_or(false) {
             out.advise(Status::Warn, format!("{} is marked for repair", v.label), "", format!("Run \"chkdsk {} /f\" as administrator and restart.", v.label));
         }
-        let mut tool = system_tool("chkdsk.exe");
-        tool.arg(&v.label);
-        let Some(status) = run_tool(ctx, tool)? else { return Ok(()) };
-        match status.code() {
+        let mut code = None;
+        // Files that change during the check look like errors. Real errors show up
+        // both times.
+        for _ in 0..2 {
+            let mut tool = system_tool("chkdsk.exe");
+            tool.arg(&v.label);
+            let Some(status) = run_tool(ctx, tool)? else { return Ok(()) };
+            code = status.code();
+            if code != Some(3) {
+                break;
+            }
+        }
+        match code {
             Some(0) => out.add(Status::Pass, format!("{} has no file system errors", v.label), ""),
             Some(3) => out.advise(
                 Status::Warn,
-                format!("The disk checker found errors on {} or could not finish", v.label),
-                "On a volume in use this can be a false alarm, because files change during the check.",
+                format!("The disk checker found errors on {} twice, or could not finish", v.label),
+                "On a volume in heavy use this can still be a false alarm, because files change during the check.",
                 format!("Run \"chkdsk {} /scan\" as administrator for a firm answer.", v.label),
             ),
             code => out.add(Status::Info, format!("The disk checker ended with code {} on {}", code.unwrap_or(-1), v.label), ""),

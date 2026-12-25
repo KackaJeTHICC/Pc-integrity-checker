@@ -15,7 +15,7 @@ use windows::Win32::System::Ioctl::*;
 use windows::Win32::System::Threading::CreateEventW;
 use windows::core::HSTRING;
 
-struct Handle(HANDLE);
+pub(super) struct Handle(HANDLE);
 unsafe impl Send for Handle {}
 unsafe impl Sync for Handle {}
 impl Drop for Handle {
@@ -24,13 +24,13 @@ impl Drop for Handle {
     }
 }
 
-fn open(path: &str, access: u32, create: FILE_CREATION_DISPOSITION, flags: FILE_FLAGS_AND_ATTRIBUTES) -> io::Result<Handle> {
+pub(super) fn open(path: &str, access: u32, create: FILE_CREATION_DISPOSITION, flags: FILE_FLAGS_AND_ATTRIBUTES) -> io::Result<Handle> {
     let share = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
     let h = unsafe { CreateFileW(&HSTRING::from(path), access, share, None, create, flags, None) }?;
     Ok(Handle(h))
 }
 
-fn control<I>(h: &Handle, code: u32, input: Option<&I>, output: &mut [u8]) -> windows::core::Result<usize> {
+pub(super) fn control<I>(h: &Handle, code: u32, input: Option<&I>, output: &mut [u8]) -> windows::core::Result<usize> {
     let mut got = 0;
     unsafe {
         DeviceIoControl(
@@ -150,6 +150,7 @@ fn describe(path: &str) -> Option<Drive> {
         path: path.into(),
         model: format!("{vendor} {product}").trim().to_string(),
         serial: text(d.SerialNumberOffset),
+        firmware: text(d.ProductRevisionOffset),
         bus: bus.into(),
         size,
         sector: sector.max(512),
@@ -256,14 +257,14 @@ fn counters(drive: &Drive) -> Option<Health> {
     let id = number(&drive.path).to_string();
     let row = rows.iter().find(|r| r.text("DeviceId") == id)?;
     let h = Health {
-        source: "Windows storage counters",
+        source: "Windows storage counters".into(),
         temperature: row.number("Temperature").filter(|t| *t > 0).map(|t| t as i64),
         worn_percent: row.number("Wear"),
         power_on_hours: row.number("PowerOnHours"),
         uncorrectable: row.number("ReadErrorsUncorrected"),
         ..Default::default()
     };
-    let empty = Health { source: h.source, ..Default::default() };
+    let empty = Health { source: h.source.clone(), ..Default::default() };
     (h != empty).then_some(h)
 }
 

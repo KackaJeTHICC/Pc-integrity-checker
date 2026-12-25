@@ -49,6 +49,8 @@ pub struct Live {
     pub map: Option<DriveMap>,
     pub results: Vec<CheckResult>,
     pub done: bool,
+    /// Set when the finished report could not be stored.
+    pub save_error: Option<String>,
 }
 
 #[derive(Clone)]
@@ -129,11 +131,13 @@ pub struct Run {
 }
 
 impl Run {
-    pub fn start(checks: Vec<Arc<dyn Check>>, opts: Options, journal: Option<PathBuf>) -> Run {
+    /// `archive` is the folder that keeps a copy of every report. The copy is
+    /// written before the crash journal goes away, so no result is ever lost.
+    pub fn start(checks: Vec<Arc<dyn Check>>, opts: Options, journal: Option<PathBuf>, archive: Option<PathBuf>) -> Run {
         let ctx = Ctx::new(opts);
         lock(&ctx.live).names = checks.iter().map(|c| c.name().to_string()).collect();
         let worker = ctx.clone();
-        let thread = std::thread::spawn(move || run_all(&checks, &worker, journal));
+        let thread = std::thread::spawn(move || run_all(&checks, &worker, journal, archive));
         Run { ctx, thread: Some(thread) }
     }
 
@@ -147,7 +151,7 @@ impl Run {
     }
 }
 
-fn run_all(checks: &[Arc<dyn Check>], ctx: &Ctx, journal: Option<PathBuf>) -> RunReport {
+fn run_all(checks: &[Arc<dyn Check>], ctx: &Ctx, journal: Option<PathBuf>, archive: Option<PathBuf>) -> RunReport {
     // A guard on Windows, nothing on systems that need no such call.
     #[allow(clippy::let_unit_value)]
     let _awake = platform::keep_awake();
@@ -180,6 +184,9 @@ fn run_all(checks: &[Arc<dyn Check>], ctx: &Ctx, journal: Option<PathBuf>) -> Ru
     }
     report.cancelled = ctx.cancelled();
     report.finished = Some(Local::now());
+    if let Some(Err(e)) = archive.map(|dir| crate::report::save(&report, &dir)) {
+        lock(&ctx.live).save_error = Some(e.to_string());
+    }
     if let Some(path) = &journal {
         crate::journal::clear(path);
     }
@@ -323,7 +330,7 @@ mod tests {
             Arc::new(Fake("panic", |_, _| panic!("boom"))),
             Arc::new(Fake("silent", |_, _| Ok(()))),
         ];
-        let mut run = Run::start(checks, Options::quick(), None);
+        let mut run = Run::start(checks, Options::quick(), None, None);
         let report = run.take_report().unwrap();
         let got: Vec<_> = report.results.iter().map(|r| r.status).collect();
         assert_eq!(got, [Status::Pass, Status::Unknown, Status::Unknown, Status::Unknown]);
@@ -333,6 +340,7 @@ mod tests {
     #[test]
     fn cancel_stops_the_run_and_the_journal_is_cleaned_up() {
         let path = std::env::temp_dir().join(format!("pcic-e-{}.json", std::process::id()));
+        let archive = path.with_extension("reports");
         let checks: Vec<Arc<dyn Check>> = vec![
             Arc::new(Fake("wait", |c, _| {
                 c.sleep(Duration::from_secs(30));
@@ -340,7 +348,7 @@ mod tests {
             })),
             Arc::new(Fake("never", |_, _| panic!("must not run"))),
         ];
-        let mut run = Run::start(checks, Options::quick(), Some(path.clone()));
+        let mut run = Run::start(checks, Options::quick(), Some(path.clone()), Some(archive.clone()));
         let begin = Instant::now();
         while !path.exists() && begin.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(5));
@@ -352,5 +360,7 @@ mod tests {
         assert!(report.cancelled);
         assert_eq!(report.results.len(), 1);
         assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(&archive).unwrap().count(), 2, "one page and one data file");
+        std::fs::remove_dir_all(&archive).unwrap();
     }
 }

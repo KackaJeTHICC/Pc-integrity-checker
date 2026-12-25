@@ -118,12 +118,12 @@ pub fn hardware_events(since: DateTime<Local>) -> anyhow::Result<Vec<Event>> {
         "Display",
         "nvlddmkm",
         "Microsoft-Windows-Kernel-Processor-Power",
+        "Microsoft-Windows-MemoryDiagnostics-Results",
     ];
-    // Windows caps the number of terms in one query, so ask in halves.
+    // One question each, so a flood from one source can't push out the others.
     let mut list = vec![];
-    for half in providers.chunks(6) {
-        let names: Vec<String> = half.iter().map(|p| format!("Provider[@Name='{p}']")).collect();
-        list.extend(events(&names.join(" or "), since, 5000)?);
+    for p in providers {
+        list.extend(events(&format!("Provider[@Name='{p}']"), since, 5000)?);
     }
     Ok(list)
 }
@@ -148,6 +148,12 @@ pub fn registry_number(path: &str, name: &str) -> Option<u32> {
     let mut buf = [0u8; 4];
     registry_raw(path, name, RRF_RT_REG_DWORD, &mut buf)?;
     Some(u32::from_le_bytes(buf))
+}
+
+pub fn registry_bytes(path: &str, name: &str) -> Option<Vec<u8>> {
+    let mut buf = [0u8; 1024];
+    let len = registry_raw(path, name, RRF_RT_REG_BINARY, &mut buf)?;
+    Some(buf[..len].to_vec())
 }
 
 pub fn registry_text(path: &str, name: &str) -> Option<String> {

@@ -14,7 +14,14 @@ mod win;
 pub use win::*;
 
 pub mod parse;
+mod sensors;
 pub mod smart;
+
+pub use sensors::GpuWatch;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
 pub struct Memory {
@@ -40,6 +47,7 @@ pub struct Drive {
     pub path: String,
     pub model: String,
     pub serial: String,
+    pub firmware: String,
     pub bus: String,
     pub size: u64,
     pub sector: u32,
@@ -88,6 +96,42 @@ impl LockedMem {
 
     pub fn bytes(&mut self) -> &mut [u8] {
         unsafe { std::slice::from_raw_parts_mut(self.ptr, self.len) }
+    }
+}
+
+/// Runs `body` on its own thread until finished or dropped.
+struct Sampler<T> {
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<T>>,
+}
+
+impl<T: Send + 'static> Sampler<T> {
+    fn start(body: impl FnOnce(&dyn Fn(Duration) -> bool) -> T + Send + 'static) -> Self {
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let thread = std::thread::spawn(move || {
+            // Waits, and says if sampling should go on.
+            body(&|time| {
+                let end = Instant::now() + time;
+                while Instant::now() < end && !flag.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                !flag.load(Ordering::Relaxed)
+            })
+        });
+        Sampler { stop, thread: Some(thread) }
+    }
+
+    fn finish(&mut self) -> Option<T> {
+        self.stop.store(true, Ordering::Relaxed);
+        self.thread.take()?.join().ok()
+    }
+}
+
+impl<T> Drop for Sampler<T> {
+    fn drop(&mut self) {
+        // A test that failed halfway must not leave its watcher running.
+        self.stop.store(true, Ordering::Relaxed);
     }
 }
 

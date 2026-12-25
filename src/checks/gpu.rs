@@ -344,6 +344,7 @@ impl Check for VideoMemoryTest {
 
     fn run(&self, ctx: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
         let mut covered = vec![];
+        let watch = platform::GpuWatch::start();
         each_gpu(ctx, out, |gpu, out| {
             let name = gpu.info.name.clone();
             let (target, dedicated) = memory_target(gpu);
@@ -367,6 +368,7 @@ impl Check for VideoMemoryTest {
             ctx.progress(0.92, format!("{name}: PCIe transfers"));
             transfers(gpu, out)
         });
+        watch.report(out);
         out.coverage = Some(covered.join("; "));
         Ok(())
     }
@@ -424,11 +426,19 @@ fn transfers(gpu: &Gpu, out: &mut Outcome) -> anyhow::Result<()> {
             "Reseat the card. If you use a riser cable, test without it. Then test the RAM.",
         );
     } else {
-        out.add(Status::Pass, format!("{name}: {} moved over PCIe and back intact", bytes(SIZE * 6)), "");
+        let way = if gpu.integrated() { "copied to graphics memory" } else { "moved over PCIe" };
+        out.add(Status::Pass, format!("{name}: {} {way} and back intact", bytes(SIZE * 6)), "");
     }
-    if let Some(l) = link {
+    // The link of graphics inside the processor says nothing.
+    if let Some(l) = link.filter(|_| !gpu.integrated()) {
         out.fact(format!("{name} link while busy"), l.text());
-        if l.width < l.max_width {
+        if l.width < l.max_width && platform::has_battery() {
+            out.add(
+                Status::Info,
+                format!("{name} uses {} of its {} PCIe lanes", l.width, l.max_width),
+                "Normal in a laptop. Most connect only half of the lanes.",
+            );
+        } else if l.width < l.max_width {
             out.advise(
                 Status::Warn,
                 format!("{name} uses only {} of its {} PCIe lanes", l.width, l.max_width),
@@ -576,18 +586,16 @@ impl Check for GpuLoad {
     }
 
     fn run(&self, ctx: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
+        let watch = platform::GpuWatch::start();
         each_gpu(ctx, out, |gpu, out| {
             let name = &gpu.info.name;
-            let watch = platform::GpuWatch::start();
             let r = load(gpu, Duration::from_secs(ctx.opts.gpu_seconds.max(2)), &|| ctx.cancelled(), &|f, wrong| {
                 ctx.progress(f, if wrong > 0 { format!("{name}: {wrong} wrong answers") } else { name.clone() })
             })?;
-            if let Some(text) = watch.finish() {
-                out.fact("Sensors under load", text);
-            }
             judge_load(name, &r, out);
             Ok(())
         });
+        watch.report(out);
         Ok(())
     }
 }
@@ -621,6 +629,7 @@ impl Check for CombinedLoad {
         let read = AtomicU64::new(0);
         let drive_errors = AtomicU64::new(0);
         let target = platform::memory().available / 3;
+        let watch = platform::GpuWatch::start();
         let (mem, cards) = std::thread::scope(|s| {
             let mem = s.spawn(|| memory::run_test(ctx, target, 1000, 0, Some(until), &ram, &|_, _| {}));
             let cards: Vec<_> = gpus.iter().map(|g| s.spawn(move || load(g, time, &stop, &|_, _| {}))).collect();
@@ -644,6 +653,7 @@ impl Check for CombinedLoad {
             let cards: Vec<_> = cards.into_iter().map(|c| c.join()).collect();
             (mem.join(), cards)
         });
+        watch.report(out);
         wrong.explain(&platform::cpus(), out);
         memory::explain(&ram, out);
         let mut parts = vec!["CPU".to_string()];
