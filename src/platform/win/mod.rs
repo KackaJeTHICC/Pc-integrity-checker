@@ -285,7 +285,7 @@ impl LimitWatch {
                 let limit = add(r"\Processor Information(_Total)\% Performance Limit");
                 let value = |c: Option<PDH_HCOUNTER>| {
                     let mut v = PDH_FMT_COUNTERVALUE::default();
-                    (PdhGetFormattedCounterValue(c?, PDH_FMT_DOUBLE, None, &mut v) == 0).then(|| v.Anonymous.doubleValue)
+                    (PdhGetFormattedCounterValue(c?, PDH_FMT_DOUBLE, None, &mut v) == 0).then_some(v.Anonymous.doubleValue)
                 };
                 PdhCollectQueryData(q);
                 let (mut speeds, mut lowest, mut mhz) = (vec![], f64::MAX, 0.0);
