@@ -133,6 +133,7 @@ fn modules(_: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
         return Ok(());
     }
     let mut installed = 0;
+    let mut known = 0;
     let mut parts = std::collections::BTreeSet::new();
     for m in &list {
         let size = m.number("Capacity").unwrap_or(0);
@@ -142,8 +143,15 @@ fn modules(_: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
         parts.insert(m.text("PartNumber"));
         out.fact(
             place.trim(),
-            format!("{} {} {}, runs at {actual} MT/s, rated {rated} MT/s", bytes(size), m.text("Manufacturer"), m.text("PartNumber")),
+            format!(
+                "{} {} {}, {}",
+                bytes(size),
+                m.text("Manufacturer"),
+                m.text("PartNumber"),
+                if actual > 0 { format!("runs at {actual} MT/s, rated {rated} MT/s") } else { "speed not reported".into() }
+            ),
         );
+        known += (actual > 0) as usize;
         if actual > 0 && rated > actual + 50 {
             out.advise(
                 Status::Warn,
@@ -170,7 +178,9 @@ fn modules(_: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
             "Reseat the sticks, check \"Maximum memory\" in msconfig, and update the BIOS.",
         );
     }
-    if out.findings.is_empty() || out.worst() <= Status::Info {
+    if known < list.len() {
+        out.add(Status::Unknown, "The BIOS does not report the speed of every module", "Normal inside a virtual machine.");
+    } else if out.findings.is_empty() || out.worst() <= Status::Info {
         out.add(Status::Pass, format!("{} running at the speed set for them", plural(list.len(), "module", "modules")), "");
     }
     Ok(())
@@ -428,6 +438,9 @@ fn network(ctx: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
         ctx.progress(0.3 + 0.3 * n as f64, format!("Pinging {name}"));
         let r = net::ping(ip, 50, &|| !ctx.cancelled())?;
         let good: Vec<u32> = r.iter().flatten().copied().collect();
+        if r.is_empty() {
+            return Ok(());
+        }
         if good.is_empty() {
             out.add(Status::Info, format!("No ping answer from {name}"), "Some routers and networks block pings, so this alone proves nothing.");
             continue;
@@ -751,14 +764,14 @@ fn file_systems(ctx: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
         tool.arg(&v.label);
         let Some(status) = run_tool(ctx, tool)? else { return Ok(()) };
         match status.code() {
-            Some(0) => out.add(Status::Pass, format!("{}: no file system errors", v.label), ""),
+            Some(0) => out.add(Status::Pass, format!("{} has no file system errors", v.label), ""),
             Some(3) => out.advise(
                 Status::Warn,
-                format!("{}: the disk checker found errors or could not finish", v.label),
+                format!("The disk checker found errors on {} or could not finish", v.label),
                 "On a volume in use this can be a false alarm, because files change during the check.",
                 format!("Run \"chkdsk {} /scan\" as administrator for a firm answer.", v.label),
             ),
-            code => out.add(Status::Info, format!("{}: the disk checker ended with code {}", v.label, code.unwrap_or(-1)), ""),
+            code => out.add(Status::Info, format!("The disk checker ended with code {} on {}", code.unwrap_or(-1), v.label), ""),
         }
     }
     anyhow::ensure!(!list.is_empty(), "No volumes found.");

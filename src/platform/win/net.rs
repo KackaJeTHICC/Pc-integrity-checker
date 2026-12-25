@@ -5,7 +5,7 @@ use windows::Win32::NetworkManagement::IpHelper::*;
 use windows::Win32::Networking::WinHttp::*;
 use windows::core::{HSTRING, PCWSTR, w};
 
-/// Sends `count` pings. Returns the time of each answer in ms, `None` for lost.
+/// Sends `count` pings, or gives up after five if none was answered. Returns the time of each answer in ms, `None` for lost.
 pub fn ping(to: Ipv4Addr, count: usize, go_on: &dyn Fn() -> bool) -> anyhow::Result<Vec<Option<u32>>> {
     let mut list = vec![];
     unsafe {
@@ -14,7 +14,7 @@ pub fn ping(to: Ipv4Addr, count: usize, go_on: &dyn Fn() -> bool) -> anyhow::Res
         // Room for one reply with its data, plus what the API asks for.
         let mut reply = [0u64; 32];
         for _ in 0..count {
-            if !go_on() {
+            if !go_on() || (list.len() == 5 && list.iter().all(Option::is_none)) {
                 break;
             }
             let n = IcmpSendEcho(
