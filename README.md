@@ -48,7 +48,7 @@ cargo build --release
 cargo test --release
 ```
 
-The programs end up in `target/release`. GitHub builds and tests every push on Windows. A tag such as `v0.1.0` also publishes a release from the tested files, with the text of `RELEASE_NOTES.md`.
+The programs end up in `target/release`. GitHub builds and tests every push on Windows. When the version in `Cargo.toml` has no release yet, a passing build publishes one, with the text of `RELEASE_NOTES.md`.
 
 `pc-integrity-checker.exe` is the window and asks for administrator rights. `pcic-cli.exe` is the command line version; see `pcic-cli --help`.
 
