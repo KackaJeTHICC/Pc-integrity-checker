@@ -2,11 +2,15 @@ name: Windows
 
 on:
   push:
-  pull_request:
+    paths-ignore: ["**.md", ".gitignore"]
   workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -16,15 +20,30 @@ jobs:
       RUSTFLAGS: -C target-feature=+crt-static
     steps:
       - uses: actions/checkout@v4
-      - uses: actions/cache@v4
+      - uses: actions/cache/restore@v4
+        id: cache
         with:
           path: |
             ~/.cargo/registry
             target
-          key: windows-${{ hashFiles('Cargo.lock') }}
+          key: windows-${{ hashFiles('Cargo.lock', 'Cargo.toml') }}
+          restore-keys: windows-
       - run: cargo build --release --locked
+      - name: Build the tests
+        run: cargo test --release --locked --no-run
+      # Saved before the tests run, so a failing test doesn't cost the next
+      # run a full rebuild.
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ steps.cache.outputs.cache-primary-key }}
       - run: cargo test --release --locked
       - name: Run the short checks on this machine
+        if: success() || failure()
+        timeout-minutes: 15
         shell: pwsh
         run: |
           $list = "overview,ram-modules,history,devices,pcie,displays,battery,network,clock,security,services,drivers,apps,volumes,drive-health,drive-speed,ram-speed,cpu-cores,cpu-load,ram-test,gpu-memory,gpu-load,combined-load,drive-write,drive-surface"
