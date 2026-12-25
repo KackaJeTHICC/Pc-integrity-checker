@@ -353,6 +353,13 @@ pub fn has_battery() -> bool {
     unsafe { GetSystemPowerStatus(&mut s) }.is_ok() && s.BatteryFlag & 128 == 0
 }
 
+pub fn on_battery() -> bool {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut s = SYSTEM_POWER_STATUS::default();
+    // 0 means unplugged, 1 plugged in, 255 unknown.
+    has_battery() && unsafe { GetSystemPowerStatus(&mut s) }.is_ok() && s.ACLineStatus == 0
+}
+
 /// Who restarted the PC on purpose in that time, if anyone did.
 pub fn planned_restart(from: DateTime<Local>, to: DateTime<Local>) -> Option<String> {
     let inside = |e: &parse::Event| e.time <= to;

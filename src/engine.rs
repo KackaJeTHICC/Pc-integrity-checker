@@ -46,7 +46,8 @@ pub struct Live {
     pub fraction: f32,
     pub message: String,
     pub log: Vec<String>,
-    pub map: Option<DriveMap>,
+    /// One for each drive being read right now.
+    pub maps: Vec<DriveMap>,
     pub results: Vec<CheckResult>,
     pub done: bool,
     /// Set when the finished report could not be stored.
@@ -95,12 +96,18 @@ impl Ctx {
         live.log.drain(..extra);
     }
 
-    pub fn set_map(&self, map: Option<DriveMap>) {
-        lock(&self.live).map = map;
+    pub fn set_maps(&self, maps: Vec<DriveMap>) {
+        lock(&self.live).maps = maps;
     }
 
-    pub fn set_tile(&self, index: usize, tile: Tile) {
-        if let Some(t) = lock(&self.live).map.as_mut().and_then(|m| m.tiles.get_mut(index)) {
+    pub fn set_map_title(&self, map: usize, title: String) {
+        if let Some(m) = lock(&self.live).maps.get_mut(map) {
+            m.title = title;
+        }
+    }
+
+    pub fn set_tile(&self, map: usize, index: usize, tile: Tile) {
+        if let Some(t) = lock(&self.live).maps.get_mut(map).and_then(|m| m.tiles.get_mut(index)) {
             // Never let a later good read hide an earlier problem in the tile.
             if tile as u8 > *t as u8 {
                 *t = tile;
@@ -172,7 +179,7 @@ fn run_all(checks: &[Arc<dyn Check>], ctx: &Ctx, journal: Option<PathBuf>, archi
             live.index = index;
             live.fraction = 0.0;
             live.message = "Starting".into();
-            live.map = None;
+            live.maps.clear();
         }
         ctx.log(check.name());
         let result = {

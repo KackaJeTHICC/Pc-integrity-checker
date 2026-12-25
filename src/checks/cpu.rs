@@ -94,6 +94,46 @@ mod x86 {
         unsafe { avx512_inner() }
     }
 
+    /// Multiply, shift and shuffle on eight 32-bit lanes.
+    #[target_feature(enable = "avx2")]
+    fn avx2_integer_inner() -> u64 {
+        let mut a = _mm256_set_epi32(8, 7, 6, 5, 4, 3, 2, 1);
+        let mut b = _mm256_set1_epi32(0x2C1B_3C6D);
+        let turn = _mm256_set_epi32(0, 7, 6, 5, 4, 3, 2, 1);
+        let odd = _mm256_set1_epi32(1);
+        for _ in 0..120_000 {
+            a = _mm256_mullo_epi32(_mm256_xor_si256(a, _mm256_srli_epi32::<15>(a)), _mm256_or_si256(b, odd));
+            b = _mm256_add_epi32(_mm256_permutevar8x32_epi32(b, turn), _mm256_shuffle_epi8(a, _mm256_set1_epi64x(0x0102_0304_0506_0700)));
+            a = _mm256_xor_si256(a, _mm256_mul_epu32(b, a));
+        }
+        let mut out = [0u64; 4];
+        unsafe { _mm256_storeu_si256(out.as_mut_ptr() as *mut _, _mm256_xor_si256(a, b)) };
+        out.iter().fold(0, |h, w| super::mix(h ^ w))
+    }
+    pub fn avx2_integer(_: &mut Vec<u64>) -> u64 {
+        unsafe { avx2_integer_inner() }
+    }
+
+    #[target_feature(enable = "sha,sse2,ssse3,sse4.1")]
+    fn sha_inner() -> u64 {
+        let mut state = [_mm_set_epi64x(0x6A09_E667_BB67_AE85, 0x510E_527F_9B05_688C), _mm_set_epi64x(0x3C6E_F372_A54F_F53A, 0x1F83_D9AB_5BE0_CD19)];
+        let mut words = [_mm_set1_epi64x(1), _mm_set1_epi64x(2), _mm_set1_epi64x(3), _mm_set1_epi64x(4)];
+        for _ in 0..60_000 {
+            // The message schedule, then four rounds.
+            let next = _mm_sha256msg1_epu32(words[0], words[1]);
+            let next = _mm_add_epi32(next, _mm_alignr_epi8::<4>(words[3], words[2]));
+            let next = _mm_sha256msg2_epu32(next, words[3]);
+            words = [words[1], words[2], words[3], next];
+            state[1] = _mm_sha256rnds2_epu32(state[1], state[0], next);
+            state[0] = _mm_sha256rnds2_epu32(state[0], state[1], _mm_shuffle_epi32::<0x0E>(next));
+        }
+        let x = _mm_xor_si128(state[0], state[1]);
+        (_mm_cvtsi128_si64(x) ^ _mm_cvtsi128_si64(_mm_unpackhi_epi64(x, x)).rotate_left(1)) as u64
+    }
+    pub fn sha(_: &mut Vec<u64>) -> u64 {
+        unsafe { sha_inner() }
+    }
+
     #[target_feature(enable = "aes,sse2")]
     fn aes_inner() -> u64 {
         let key = _mm_set_epi64x(0x0F0E_0D0C_0B0A_0908, 0x0706_0504_0302_0100);
@@ -134,34 +174,141 @@ fn caches(buf: &mut Vec<u64>) -> u64 {
     buf.iter().fold(h, |h, w| h.rotate_left(1) ^ w)
 }
 
-pub fn kernels() -> Vec<(&'static str, Kernel)> {
-    let mut list: Vec<(&'static str, Kernel)> = vec![
-        ("integer math", integer),
-        ("division and square root", divide),
-        ("cache", caches),
+/// Packs text and unpacks it again. Unpacking is full of branches that are hard
+/// to predict, and unstable CPUs tend to get it wrong before anything else.
+fn unpack(buf: &mut Vec<u64>) -> u64 {
+    const SIZE: usize = 1 << 16;
+    const WORDS: [&[u8]; 8] = [b"memory ", b"drive ", b"a ", b"processor ", b"is ", b"voltage ", b"checked ", b"0123456789"];
+    let mut text: Vec<u8> = Vec::with_capacity(SIZE + 16);
+    let mut n = 0;
+    while text.len() < SIZE {
+        let r = mix(n);
+        text.extend_from_slice(WORDS[(r % 8) as usize]);
+        if r >> 60 == 0 {
+            text.extend_from_slice(&r.to_le_bytes());
+        }
+        n += 1;
+    }
+    text.truncate(SIZE);
+    let text = std::hint::black_box(text);
+
+    // Tokens: 0, length, plain bytes; or length (4 and up), distance in two bytes.
+    let mut last = vec![usize::MAX; 1 << 13];
+    let mut packed: Vec<u8> = Vec::with_capacity(SIZE);
+    let mut plain: Vec<u8> = vec![];
+    let flush = |plain: &mut Vec<u8>, packed: &mut Vec<u8>| {
+        for part in plain.chunks(255) {
+            packed.extend([0, part.len() as u8]);
+            packed.extend_from_slice(part);
+        }
+        plain.clear();
+    };
+    let mut at = 0;
+    while at < text.len() {
+        let mut len = 0;
+        let mut from = 0;
+        if at + 4 <= text.len() {
+            let key = u32::from_le_bytes([text[at], text[at + 1], text[at + 2], text[at + 3]]);
+            let slot = &mut last[(key.wrapping_mul(0x9E37_79B1) >> 19) as usize];
+            from = std::mem::replace(slot, at);
+            if from != usize::MAX && at - from <= 0xFFFF {
+                len = text[at..].iter().zip(&text[from..]).take(255).take_while(|(a, b)| a == b).count();
+            }
+        }
+        if len >= 4 {
+            flush(&mut plain, &mut packed);
+            let back = ((at - from) as u16).to_le_bytes();
+            packed.extend([len as u8, back[0], back[1]]);
+            at += len;
+        } else {
+            plain.push(text[at]);
+            at += 1;
+        }
+    }
+    flush(&mut plain, &mut packed);
+
+    let mut hash = packed.len() as u64;
+    for _ in 0..8 {
+        let mut out: Vec<u8> = Vec::with_capacity(SIZE);
+        let mut rest = std::hint::black_box(packed.as_slice());
+        // A wrong value must end in a wrong answer, never in a crash.
+        while let [kind, a, tail @ ..] = rest {
+            if *kind == 0 {
+                let n = (*a as usize).min(tail.len());
+                out.extend_from_slice(&tail[..n]);
+                rest = &tail[n..];
+            } else {
+                let [b, tail @ ..] = tail else { break };
+                let back = u16::from_le_bytes([*a, *b]) as usize;
+                if back == 0 || back > out.len() || out.len() > SIZE {
+                    break;
+                }
+                for _ in 0..*kind {
+                    out.push(out[out.len() - back]);
+                }
+                rest = tail;
+            }
+        }
+        if out != text {
+            return !hash;
+        }
+        buf.clear();
+        hash = out.chunks_exact(8).fold(hash, |h, c| mix(h ^ u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])));
+    }
+    hash
+}
+
+/// A calculation and its one right answer. Every answer follows from IEEE 754
+/// and the instruction set alone, so it is the same on every healthy CPU.
+#[derive(Clone, Copy)]
+pub struct Test {
+    pub name: &'static str,
+    run: Kernel,
+    right: u64,
+}
+
+pub fn kernels() -> Vec<Test> {
+    let test = |name, run: Kernel, right| Test { name, run, right };
+    let mut list = vec![
+        test("integer math", integer, GOLD_INTEGER),
+        test("division and square root", divide, GOLD_DIVIDE),
+        test("cache", caches, GOLD_CACHES),
+        test("unpacking data", unpack, GOLD_UNPACK),
+        test("matrix math", matrix_plain, GOLD_MATRIX),
     ];
     #[cfg(target_arch = "x86_64")]
     {
         let avx2 = is_x86_feature_detected!("avx2") && is_x86_feature_detected!("fma");
         if avx2 {
-            list.push(("AVX2 matrix math", x86::avx2));
+            list.push(test("AVX2 matrix math", x86::avx2, GOLD_FMA));
+            list.push(test("AVX2 integer math", x86::avx2_integer, GOLD_LANES));
         }
         if is_x86_feature_detected!("avx512f")
             && is_x86_feature_detected!("avx512dq")
             && is_x86_feature_detected!("avx512vl")
             && avx2
         {
-            list.push(("AVX-512 matrix math", x86::avx512));
+            list.push(test("AVX-512 matrix math", x86::avx512, GOLD_FMA));
         }
         if is_x86_feature_detected!("aes") {
-            list.push(("AES unit", x86::aes));
+            list.push(test("AES unit", x86::aes, GOLD_AES));
         }
-    }
-    if list.len() == 3 {
-        list.push(("matrix math", matrix_plain));
+        if is_x86_feature_detected!("sha") && is_x86_feature_detected!("ssse3") && is_x86_feature_detected!("sse4.1") {
+            list.push(test("SHA unit", x86::sha, GOLD_SHA));
+        }
     }
     list
 }
+
+const GOLD_INTEGER: u64 = 0x9528544b8a2a8c80;
+const GOLD_DIVIDE: u64 = 0xc34a3ff6003047c6;
+const GOLD_CACHES: u64 = 0xac8ebbf2b3428d49;
+const GOLD_UNPACK: u64 = 0x3a26fa3f4aa8b19f;
+const GOLD_MATRIX: u64 = 0xa8ec19350e737232;
+const GOLD_FMA: u64 = 0x47550f6948e47918;
+const GOLD_LANES: u64 = 0x422b6eed6b2835eb;
+const GOLD_AES: u64 = 0xc61dffc87cc5bb67;
+const GOLD_SHA: u64 = 0xd41fd6f2860131c9;
 
 /// Wrong answers, counted per CPU and kernel.
 #[derive(Default)]
@@ -197,51 +344,12 @@ impl Wrong {
     }
 }
 
-/// The right answer of each kernel, by majority over all CPUs, so one bad core
-/// can't define what is correct.
-fn answers(cpus: &[Cpu], list: &[(&'static str, Kernel)], wrong: &Wrong) -> Vec<u64> {
-    let all: Vec<Vec<u64>> = cpus
-        .iter()
-        .map(|cpu| {
-            std::thread::scope(|s| {
-                s.spawn(|| {
-                    platform::pin_thread(cpu);
-                    let mut buf = vec![];
-                    list.iter().map(|k| (k.1)(&mut buf)).collect()
-                })
-                .join()
-                .unwrap_or_default()
-            })
-        })
-        .collect();
-    (0..list.len())
-        .map(|k| {
-            let right = majority(all.iter().filter_map(|a| a.get(k).copied()));
-            for (cpu, a) in cpus.iter().zip(&all) {
-                if a.get(k) != Some(&right) {
-                    wrong.add(cpu.index, list[k].0);
-                }
-            }
-            right
-        })
-        .collect()
-}
-
-fn majority(values: impl Iterator<Item = u64>) -> u64 {
-    let mut votes: BTreeMap<u64, usize> = BTreeMap::new();
-    for v in values {
-        *votes.entry(v).or_default() += 1;
-    }
-    votes.into_iter().max_by_key(|(_, n)| *n).map_or(0, |(v, _)| v)
-}
-
 /// Loads the given CPUs until `stop` says so. `pulse` switches all of them on
 /// and off together, which hits the voltage regulators harder than steady load.
 /// Returns rounds finished per CPU.
 fn load(
     cpus: &[Cpu],
-    list: &[(&'static str, Kernel)],
-    right: &[u64],
+    list: &[Test],
     pulse: bool,
     wrong: &Wrong,
     stop: &AtomicBool,
@@ -254,7 +362,7 @@ fn load(
                 platform::pin_thread(cpu);
                 let mut buf = vec![];
                 while !stop.load(Ordering::Relaxed) {
-                    for ((name, kernel), right) in list.iter().zip(right) {
+                    for test in list {
                         if stop.load(Ordering::Relaxed) {
                             break;
                         }
@@ -264,8 +372,8 @@ fn load(
                                 std::thread::sleep(Duration::from_millis(200 - phase));
                             }
                         }
-                        if kernel(&mut buf) != *right {
-                            wrong.add(cpu.index, name);
+                        if (test.run)(&mut buf) != test.right {
+                            wrong.add(cpu.index, test.name);
                         }
                         rounds.fetch_add(1, Ordering::Relaxed);
                     }
@@ -280,12 +388,11 @@ fn load(
 pub fn stress(ctx: &Ctx, time: Duration, pulse: bool, wrong: &Wrong, tick: &dyn Fn(f64)) -> Vec<u64> {
     let cpus = platform::cpus();
     let list = kernels();
-    let right = answers(&cpus, &list, wrong);
     let stop = AtomicBool::new(false);
     let rounds: Vec<AtomicU64> = cpus.iter().map(|_| AtomicU64::new(0)).collect();
     let mut rate = vec![];
     std::thread::scope(|s| {
-        s.spawn(|| load(&cpus, &list, &right, pulse, wrong, &stop, &rounds));
+        s.spawn(|| load(&cpus, &list, pulse, wrong, &stop, &rounds));
         let begin = Instant::now();
         let mut last = 0;
         while begin.elapsed() < time && ctx.sleep(Duration::from_secs(1).min(time)) {
@@ -346,7 +453,7 @@ impl Check for CpuLoad {
         out.coverage = Some(format!(
             "{} threads, {}",
             cpus.len(),
-            kernels().iter().map(|k| k.0).collect::<Vec<_>>().join(", ")
+            kernels().iter().map(|k| k.name).collect::<Vec<_>>().join(", ")
         ));
         wrong.explain(&cpus, out);
         if wrong.total() == 0 && !ctx.cancelled() {
@@ -397,7 +504,6 @@ impl Check for CpuCores {
         let cpus = platform::cpus();
         let list = kernels();
         let wrong = Wrong::default();
-        let right = answers(&cpus, &list, &wrong);
         let mut first: Vec<Cpu> = vec![];
         for c in &cpus {
             if !first.iter().any(|f| f.core == c.core) {
@@ -414,7 +520,7 @@ impl Check for CpuCores {
             let stop = AtomicBool::new(false);
             let rounds = [AtomicU64::new(0)];
             std::thread::scope(|s| {
-                s.spawn(|| load(std::slice::from_ref(cpu), &list, &right, false, &wrong, &stop, &rounds));
+                s.spawn(|| load(std::slice::from_ref(cpu), &list, false, &wrong, &stop, &rounds));
                 ctx.sleep(time);
                 stop.store(true, Ordering::Relaxed);
             });
@@ -579,46 +685,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn kernels_always_give_the_same_answer() {
-        for (name, k) in kernels() {
-            let mut buf = vec![];
-            let first = k(&mut buf);
-            assert_ne!(first, 0, "{name}");
-            for _ in 0..3 {
-                assert_eq!(k(&mut buf), first, "{name}");
-            }
+    fn every_kernel_gives_its_known_answer() {
+        // Also proves that the compiler and the system don't matter: the tests
+        // run on Linux and Windows, on CPUs of different makers.
+        let mut buf = vec![];
+        let bad: Vec<String> = kernels()
+            .iter()
+            .flat_map(|k| [(k.run)(&mut buf), (k.run)(&mut buf)].map(|got| (k, got)))
+            .filter(|(k, got)| *got != k.right)
+            .map(|(k, got)| format!("{}: {got:#x}", k.name))
+            .collect();
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    #[test]
+    fn no_kernel_takes_long_enough_to_blur_the_load_pulses() {
+        for k in kernels() {
+            let begin = Instant::now();
+            (k.run)(&mut vec![]);
+            assert!(begin.elapsed() < Duration::from_millis(if cfg!(debug_assertions) { 2000 } else { 80 }), "{} took {:?}", k.name, begin.elapsed());
         }
-    }
-
-    #[test]
-    fn answers_match_on_every_machine() {
-        // Fixed values: these kernels use only operations IEEE 754 and the
-        // instruction set define exactly, so any other result is a bug or a
-        // broken CPU.
-        let mut b = vec![];
-        assert_eq!(integer(&mut b), GOLDEN_INTEGER);
-        assert_eq!(divide(&mut b), GOLDEN_DIVIDE);
-        assert_eq!(caches(&mut b), GOLDEN_CACHES);
-    }
-    const GOLDEN_INTEGER: u64 = 0x9528544b8a2a8c80;
-    const GOLDEN_DIVIDE: u64 = 0xc34a3ff6003047c6;
-    const GOLDEN_CACHES: u64 = 0xac8ebbf2b3428d49;
-
-    #[test]
-    fn one_bad_core_cannot_outvote_the_rest() {
-        assert_eq!(majority([5, 5, 9, 5].into_iter()), 5);
     }
 
     #[test]
     fn a_wrong_answer_names_the_core() {
         let cpus = vec![Cpu { index: 0, group: 0, number: 0, core: 0, class: 0 }];
         let wrong = Wrong::default();
-        let list = kernels();
-        let right = vec![1; list.len()]; // deliberately wrong expectations
+        // Deliberately wrong expectations.
+        let list: Vec<Test> = kernels().into_iter().map(|k| Test { right: k.right ^ 1, ..k }).collect();
         let stop = AtomicBool::new(false);
         let rounds = [AtomicU64::new(0)];
         std::thread::scope(|s| {
-            s.spawn(|| load(&cpus, &list, &right, false, &wrong, &stop, &rounds));
+            s.spawn(|| load(&cpus, &list, false, &wrong, &stop, &rounds));
             while rounds[0].load(Ordering::Relaxed) < 3 {
                 std::thread::yield_now();
             }

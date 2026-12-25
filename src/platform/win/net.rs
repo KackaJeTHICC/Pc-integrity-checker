@@ -41,8 +41,18 @@ pub struct Response {
     pub body: Vec<u8>,
 }
 
-/// Plain HTTPS GET through the system proxy settings, at most 4 MB.
+/// HTTPS GET through the system proxy settings, at most 4 MB.
 pub fn https_get(host: &str, path: &str) -> anyhow::Result<Response> {
+    get(host, path, true)
+}
+
+/// The same without encryption, for the one question a wrong clock would break:
+/// certificates look expired when the clock is off.
+pub fn http_get(host: &str, path: &str) -> anyhow::Result<Response> {
+    get(host, path, false)
+}
+
+fn get(host: &str, path: &str, secure: bool) -> anyhow::Result<Response> {
     struct Net(*mut core::ffi::c_void);
     impl Drop for Net {
         fn drop(&mut self) {
@@ -63,7 +73,7 @@ pub fn https_get(host: &str, path: &str) -> anyhow::Result<Response> {
             0,
         ))?;
         WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 15_000)?;
-        let connect = check(WinHttpConnect(session.0, &HSTRING::from(host), 443, 0))?;
+        let connect = check(WinHttpConnect(session.0, &HSTRING::from(host), if secure { 443 } else { 80 }, 0))?;
         let request = check(WinHttpOpenRequest(
             connect.0,
             w!("GET"),
@@ -71,7 +81,7 @@ pub fn https_get(host: &str, path: &str) -> anyhow::Result<Response> {
             PCWSTR::null(),
             PCWSTR::null(),
             std::ptr::null(),
-            WINHTTP_FLAG_SECURE,
+            if secure { WINHTTP_FLAG_SECURE } else { WINHTTP_OPEN_REQUEST_FLAGS(0) },
         ))?;
         WinHttpSendRequest(request.0, None, None, 0, 0, 0)?;
         WinHttpReceiveResponse(request.0, std::ptr::null_mut())?;

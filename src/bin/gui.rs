@@ -41,6 +41,7 @@ struct App {
     notice: Option<String>,
     tool_notice: Option<String>,
     blocked: bool,
+    on_battery: bool,
     /// When the journal was last looked at, in window time.
     looked: f64,
     closing: bool,
@@ -139,6 +140,7 @@ impl App {
             notice: None,
             tool_notice: None,
             blocked: false,
+            on_battery: platform::on_battery(),
             looked: 0.0,
             closing: false,
             screen_test: None,
@@ -190,6 +192,7 @@ impl App {
             let size = platform::memory().available as f64 * o.ram_percent as f64 / 100.0;
             t += o.ram_passes as f64 * (size * 30.0 / 12e9 + o.ram_fade_seconds as f64 * 2.0);
         }
+        let mut longest = 0f64;
         for d in self.drives.iter().filter(|d| !o.skip_drives.contains(&d.path)) {
             let rate = match (d.bus.as_str(), d.rotational) {
                 ("NVMe", _) => 2.5e9,
@@ -198,13 +201,14 @@ impl App {
                 _ => 4.5e8,
             };
             if on("drive-surface") {
-                t += d.size as f64 * o.surface_percent as f64 / 100.0 / rate;
+                // All drives are read at the same time, so the slowest one counts.
+                longest = longest.max(d.size as f64 * o.surface_percent as f64 / 100.0 / rate);
             }
             if on("drive-write") {
                 t += (o.write_test_gb << 30) as f64 * 2.5 / rate;
             }
         }
-        t
+        t + longest
     }
 
     fn check_page(&mut self, ui: &mut Ui) {
@@ -212,6 +216,9 @@ impl App {
         ui.add_space(6.0);
         if !self.admin {
             warn_box(ui, "Not running as administrator. Drive tests, health data and some Windows checks will give no answer.");
+        }
+        if self.on_battery {
+            warn_box(ui, "Running on battery. Plug in the charger first, or the PC may slow down or shut off in the middle of a test.");
         }
         if self.blocked {
             warn_box(ui, "Another copy of this app is running a test, or was closed seconds ago. This clears by itself once that copy is gone.");
@@ -349,9 +356,12 @@ impl App {
         });
         dim(ui, format!("Check {} of {count}", live.index + 1));
         ui.add(ProgressBar::new(live.fraction).desired_height(14.0).text(format!("{:.0}%", live.fraction * 100.0)));
-        ui.label(&live.message);
+        // The drive maps carry their own text.
+        if live.maps.is_empty() {
+            ui.label(&live.message);
+        }
         ui.add_space(8.0);
-        if let Some(map) = &live.map {
+        for map in &live.maps {
             card(ui, |ui| {
                 ui.strong(&map.title);
                 drive_map(ui, &map.tiles);
@@ -666,11 +676,13 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
             }
         }
-        if self.blocked {
-            // Reads a small file, and only while this message is up.
+        if self.run.is_none() && self.page == Page::Check {
             if ctx.input(|i| i.time) - self.looked > 2.0 {
                 self.looked = ctx.input(|i| i.time);
-                self.look_back();
+                self.on_battery = platform::on_battery();
+                if self.blocked {
+                    self.look_back();
+                }
             }
             ctx.request_repaint_after(Duration::from_secs(2));
         }

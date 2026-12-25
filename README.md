@@ -7,13 +7,13 @@ Tests a PC for real instead of asking its parts how they feel. Windows 11 first;
 | Part | How |
 |---|---|
 | RAM | Writes and re-reads patterns over all memory it can claim: address lines, moving inversions, random data, block moves, neighbour disturbance, bit fade |
-| Drives | Reads every sector around the cache, narrows errors down to single sectors, finds slow spots, compares health data before and after, and remembers it to show what got worse since the last check |
+| Drives | Reads every sector of all drives at the same time, around the cache, narrows errors down to single sectors, finds slow spots, compares health data before and after, and remembers it to show what got worse since the last check |
 | Free space | Optional: writes known data, reads it back, compares every byte, deletes it |
-| CPU | Known-answer math (integer, divide, AVX2, AVX-512, AES, cache) on all cores, in pulses, and on one core at a time |
+| CPU | Known-answer math (integer, divide, unpacking, AVX2, AVX-512, AES, SHA, cache) on all cores, in pulses, and on one core at a time |
 | Graphics | Video memory patterns, sustained compute with checked answers, PCIe transfers both ways. Watches heat, power limits and, on NVIDIA cards, PCIe retries |
 | Power supply | CPU, RAM, graphics and drives loaded together |
 | PCIe and devices | Link width and speed, broken devices, missing drivers, logged PCIe errors, USB 3 devices stuck at USB 2 speed |
-| Windows | System files, component store, file systems, 90 days of crash and hardware error history, failed services, security settings |
+| Windows | System files, component store, file systems, 90 days of crash and hardware error history, programs that crash, failed services, security settings |
 | Updates | Windows Update, drivers from Windows Update, NVIDIA driver version, winget, CPU microcode and SSD firmware with known faults |
 | Others | Battery wear, network loss and link speed, clock, screen refresh rate, screen, speaker and keyboard tests |
 
@@ -33,7 +33,7 @@ If the PC crashes during a test, the next start says which test it died in. A no
 - No check writes to a drive directly. The free-space test creates files in its own folder and deletes them.
 - Nothing is installed, repaired or changed. The app tells you what to do and leaves it to you.
 - A load test can crash a PC that is already unstable. Save your work first.
-- Network use: pings to your router and 1.1.1.1, a request to www.microsoft.com for the time, Windows Update, winget, and NVIDIA's driver lookup if you have an NVIDIA card. No report is ever sent anywhere. Reports and drive history stay in `%LOCALAPPDATA%\PC Integrity Checker`.
+- Network use: pings to your router and 1.1.1.1, a request to www.msftconnecttest.com (or www.microsoft.com) for the time, Windows Update, winget, and NVIDIA's driver lookup if you have an NVIDIA card. No report is ever sent anywhere. Reports and drive history stay in `%LOCALAPPDATA%\PC Integrity Checker`.
 
 ## What it can't test
 

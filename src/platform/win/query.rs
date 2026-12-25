@@ -66,13 +66,17 @@ pub fn cim(query: &str) -> anyhow::Result<Vec<Row>> {
 
 /// Events from the System log, newest first.
 pub fn events(filter: &str, since: DateTime<Local>, most: usize) -> anyhow::Result<Vec<Event>> {
+    log_events("System", filter, since, most)
+}
+
+pub fn log_events(log: &str, filter: &str, since: DateTime<Local>, most: usize) -> anyhow::Result<Vec<Event>> {
     let time = since.with_timezone(&Utc).format("%Y-%m-%dT%H:%M:%S%.3fZ");
     let query = format!("*[System[TimeCreated[@SystemTime>='{time}'] and ({filter})]]");
     let mut list = vec![];
     unsafe {
         let set = EvtQuery(
             None,
-            &HSTRING::from("System"),
+            &HSTRING::from(log),
             &HSTRING::from(query),
             EvtQueryChannelPath.0 | EvtQueryReverseDirection.0,
         )?;
