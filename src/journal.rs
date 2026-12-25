@@ -1,0 +1,193 @@
+//! Crash journal.
+//!
+//! Faulty RAM, a weak power supply or an unstable overclock usually takes the
+//! whole PC down, and an ordinary report dies with it. Before each check and
+//! every few seconds during it, the engine writes what it is doing to disk. On
+//! the next start the leftover file says which test the PC died in.
+
+use crate::model::{CheckResult, RunReport};
+use chrono::{DateTime, Local};
+use serde::{Deserialize, Serialize};
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Running {
+    pub id: String,
+    pub name: String,
+    pub message: String,
+    pub since: DateTime<Local>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Journal {
+    pub report: RunReport,
+    pub heartbeat: DateTime<Local>,
+    pub running: Option<Running>,
+}
+
+/// What a leftover journal means.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Verdict {
+    /// The PC restarted while a check was running.
+    PcWentDown,
+    /// The PC stayed up, so only the app ended.
+    AppEnded,
+}
+
+pub fn path() -> PathBuf {
+    crate::platform::data_dir().join("run-in-progress.json")
+}
+
+impl Journal {
+    pub fn save(&self, path: &Path) -> std::io::Result<()> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        // Write a sibling then rename, so a crash mid-write keeps the old copy.
+        let tmp = path.with_extension("tmp");
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(&serde_json::to_vec(self)?)?;
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&tmp, path)
+    }
+
+    pub fn load(path: &Path) -> Option<Journal> {
+        serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    }
+
+    pub fn verdict(&self, boot: Option<DateTime<Local>>) -> Verdict {
+        match boot {
+            Some(boot) if boot > self.heartbeat => Verdict::PcWentDown,
+            _ => Verdict::AppEnded,
+        }
+    }
+
+    /// The interrupted run as a report, with the interruption as a result.
+    pub fn into_report(self, verdict: &Verdict) -> RunReport {
+        use crate::model::{Category, Finding, Status};
+        let mut report = self.report;
+        if let Some(running) = self.running {
+            let when = self.heartbeat.format("%Y-%m-%d %H:%M:%S");
+            let (status, title, advice) = match verdict {
+                Verdict::PcWentDown => (
+                    Status::Fail,
+                    format!("The PC restarted or lost power during \"{}\"", running.name),
+                    "Unless you restarted it yourself, treat this as a failed test. \
+                     Remove any overclock, undervolt and XMP/EXPO profile and run the same test again. \
+                     If it still dies, suspect the part under test, then the power supply and cooling.",
+                ),
+                // The window draws with the same graphics driver, so a driver
+                // crash takes the app with it.
+                Verdict::AppEnded if running.id.starts_with("gpu-") || running.id == "combined-load" => (
+                    Status::Warn,
+                    format!("The app ended during \"{}\"", running.name),
+                    "If you didn't close it yourself, the graphics driver probably crashed. \
+                     Remove any GPU overclock, reinstall the graphics driver and run this check again.",
+                ),
+                Verdict::AppEnded => (
+                    Status::Unknown,
+                    format!("The app ended during \"{}\"", running.name),
+                    "The PC itself stayed up. Run this check again.",
+                ),
+            };
+            report.results.push(CheckResult {
+                id: running.id,
+                name: running.name,
+                category: Category::Overview,
+                status,
+                seconds: (self.heartbeat - running.since).num_seconds().max(0) as f64,
+                coverage: None,
+                findings: vec![Finding {
+                    status,
+                    title,
+                    detail: format!("Last sign of life {when}: {}", running.message),
+                    advice: Some(advice.into()),
+                }],
+                facts: vec![],
+            });
+        }
+        report.finished = Some(self.heartbeat);
+        report
+    }
+}
+
+/// What an earlier run left behind.
+pub enum Leftover {
+    Nothing,
+    /// Another copy of the app wrote to the journal seconds ago.
+    StillRunning,
+    Interrupted(RunReport, Verdict),
+}
+
+/// Looks for an interrupted run and clears its journal.
+pub fn leftover(path: &Path) -> Leftover {
+    let Some(journal) = Journal::load(path) else { return Leftover::Nothing };
+    let verdict = journal.verdict(crate::platform::boot_time());
+    let age = Local::now() - journal.heartbeat;
+    if verdict == Verdict::AppEnded && age < chrono::Duration::seconds(8) && age > chrono::Duration::seconds(-8) {
+        return Leftover::StillRunning;
+    }
+    clear(path);
+    Leftover::Interrupted(journal.into_report(&verdict), verdict)
+}
+
+pub fn clear(path: &Path) {
+    let _ = std::fs::remove_file(path);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::Status;
+    use chrono::Duration;
+
+    fn journal() -> Journal {
+        let now = Local::now();
+        Journal {
+            report: RunReport {
+                app_version: "t".into(),
+                started: now,
+                finished: None,
+                mode: "Deep".into(),
+                cancelled: false,
+                results: vec![],
+            },
+            heartbeat: now,
+            running: Some(Running {
+                id: "ram".into(),
+                name: "RAM".into(),
+                message: "pass 2".into(),
+                since: now - Duration::seconds(30),
+            }),
+        }
+    }
+
+    #[test]
+    fn a_reboot_after_the_last_heartbeat_is_a_failure() {
+        let j = journal();
+        let v = j.verdict(Some(j.heartbeat + Duration::seconds(40)));
+        assert_eq!(v, Verdict::PcWentDown);
+        let r = j.into_report(&v);
+        assert_eq!(r.worst(), Status::Fail);
+        assert!(r.results[0].findings[0].detail.contains("pass 2"));
+    }
+
+    #[test]
+    fn a_closed_app_is_not_blamed_on_the_pc() {
+        let j = journal();
+        let v = j.verdict(Some(j.heartbeat - Duration::hours(5)));
+        assert_eq!(v, Verdict::AppEnded);
+        assert_eq!(j.into_report(&v).worst(), Status::Unknown);
+    }
+
+    #[test]
+    fn survives_a_round_trip() {
+        let p = std::env::temp_dir().join(format!("pcic-j-{}.json", std::process::id()));
+        journal().save(&p).unwrap();
+        assert_eq!(Journal::load(&p).unwrap().running.unwrap().id, "ram");
+        clear(&p);
+        assert!(Journal::load(&p).is_none());
+    }
+}
