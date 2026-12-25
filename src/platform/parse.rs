@@ -142,6 +142,38 @@ fn meaning(provider: &str, id: u32) -> Option<(&'static str, Weight)> {
     })
 }
 
+#[derive(Debug, Default, PartialEq)]
+pub struct Crashes {
+    pub total: usize,
+    /// Programs and how often each crashed, most often first.
+    pub programs: Vec<(String, usize)>,
+    /// How many different programs crashed in a way bad hardware can cause.
+    pub suspicious: usize,
+}
+
+/// Sums up "Application Error" events. Their values come in a fixed order:
+/// program, version, time, module, version, time, exception code.
+pub fn crashes(events: &[Event]) -> Crashes {
+    let mut count = std::collections::BTreeMap::<String, usize>::new();
+    let mut suspicious = std::collections::BTreeSet::new();
+    for e in events {
+        let value = |n: usize| e.data.get(n).map_or("", |d| d.1.trim());
+        let program = value(0).to_string();
+        if program.is_empty() {
+            continue;
+        }
+        let code = value(6).to_ascii_lowercase();
+        // Bad address, failed page read, invalid or privileged instruction.
+        if ["c0000005", "c0000006", "c000001d", "c0000096"].contains(&code.trim_start_matches("0x")) {
+            suspicious.insert(program.to_ascii_lowercase());
+        }
+        *count.entry(program).or_default() += 1;
+    }
+    let mut programs: Vec<_> = count.into_iter().collect();
+    programs.sort_by_key(|p| std::cmp::Reverse(p.1));
+    Crashes { total: programs.iter().map(|p| p.1).sum(), programs, suspicious: suspicious.len() }
+}
+
 /// Name and usual suspects of common blue screen codes.
 pub fn bugcheck(code: u32) -> (&'static str, &'static str) {
     match code {
@@ -330,6 +362,19 @@ mod tests {
         let e = event(&xml).unwrap();
         assert_eq!((e.level, e.get("CompletionType"), e.get("NumBadPages")), (2, Some("Fail"), Some("7")));
         assert_eq!(e.meaning().unwrap().1, Weight::Fault);
+    }
+
+    #[test]
+    fn crashes_are_counted_by_program_and_kind() {
+        let crash = |app: &str, code: &str| Event {
+            provider: "Application Error".into(),
+            id: 1000,
+            time: Local::now(),
+            level: 2,
+            data: [app, "1.0", "t", "x.dll", "1", "t", code, "0"].iter().enumerate().map(|(i, v)| (i.to_string(), v.to_string())).collect(),
+        };
+        let c = crashes(&[crash("a.exe", "c0000005"), crash("a.exe", "0xC000001D"), crash("b.exe", "e0434352"), Event { data: vec![], ..crash("", "") }]);
+        assert_eq!(c, Crashes { total: 3, programs: vec![("a.exe".into(), 2), ("b.exe".into(), 1)], suspicious: 1 });
     }
 
     #[test]

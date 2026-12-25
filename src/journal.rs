@@ -68,6 +68,13 @@ impl Journal {
         }
     }
 
+    /// Earliest time a request for the restart that ended this run can have
+    /// come. Never before the run itself, or the restart before it would excuse
+    /// a crash.
+    fn restart_window(&self) -> DateTime<Local> {
+        (self.heartbeat - chrono::Duration::minutes(10)).max(self.report.started)
+    }
+
     /// The interrupted run as a report, with the interruption as a result.
     pub fn into_report(self, verdict: &Verdict) -> RunReport {
         use crate::model::{Finding, Status};
@@ -143,7 +150,7 @@ pub fn leftover(path: &Path) -> Leftover {
     let boot = crate::platform::boot_time();
     let mut verdict = journal.verdict(boot);
     if let (Verdict::PcWentDown, Some(boot)) = (&verdict, boot)
-        && let Some(by) = crate::platform::planned_restart(journal.heartbeat - chrono::Duration::minutes(10), boot)
+        && let Some(by) = crate::platform::planned_restart(journal.restart_window(), boot)
     {
         verdict = Verdict::Restarted(by);
     }
@@ -212,6 +219,15 @@ mod tests {
         let r = journal().into_report(&v);
         assert_eq!(r.worst(), Status::Unknown);
         assert!(r.results[0].findings[0].detail.contains("MoUsoCoreWorker.exe"));
+    }
+
+    #[test]
+    fn the_restart_before_a_run_does_not_excuse_a_crash() {
+        let mut j = journal();
+        j.report.started = j.heartbeat - Duration::minutes(3);
+        assert_eq!(j.restart_window(), j.report.started);
+        j.report.started = j.heartbeat - Duration::hours(3);
+        assert_eq!(j.restart_window(), j.heartbeat - Duration::minutes(10));
     }
 
     #[test]

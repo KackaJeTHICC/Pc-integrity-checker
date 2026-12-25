@@ -126,6 +126,16 @@ impl Outcome {
         self.facts.push((name.into(), value.into()));
     }
 
+    /// Adds what another part of the same check found.
+    pub fn merge(&mut self, other: Outcome) {
+        self.findings.extend(other.findings);
+        self.facts.extend(other.facts);
+        self.coverage = match (self.coverage.take(), other.coverage) {
+            (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+            (a, b) => a.or(b),
+        };
+    }
+
     pub fn worst(&self) -> Status {
         self.findings.iter().map(|f| f.status).max().unwrap_or(Status::Unknown)
     }

@@ -113,6 +113,11 @@ pub fn parse_ata(data: &[u8], thresholds: &[u8]) -> Option<Health> {
     Some(h)
 }
 
+/// Temperature in °C from which a drive needs better cooling.
+pub fn too_hot(rotational: bool) -> i64 {
+    if rotational { 55 } else { 75 }
+}
+
 /// Judges one reading.
 pub fn judge(name: &str, h: &Health, rotational: bool, out: &mut Outcome) {
     let start = out.findings.len();
@@ -168,7 +173,7 @@ pub fn judge(name: &str, h: &Health, rotational: bool, out: &mut Outcome) {
         Some(w) if w >= 80 => out.add(Status::Warn, format!("{name} has used {w}% of its rated write life"), ""),
         _ => {}
     }
-    let hot = if rotational { 55 } else { 75 };
+    let hot = too_hot(rotational);
     if let Some(t) = h.temperature.filter(|t| (hot..150).contains(t)) {
         out.advise(Status::Warn, format!("{name} is running at {t} °C"), "", "Improve airflow or add a heatsink.");
     }

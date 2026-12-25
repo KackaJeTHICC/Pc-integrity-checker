@@ -245,6 +245,10 @@ pub fn has_battery() -> bool {
     fs::read_dir("/sys/class/power_supply").into_iter().flatten().flatten().any(|e| read(e.path().join("type")).as_deref() == Some("Battery"))
 }
 
+pub fn on_battery() -> bool {
+    has_battery() && !fs::read_dir("/sys/class/power_supply").into_iter().flatten().flatten().any(|e| read(e.path().join("online")).as_deref() == Some("1"))
+}
+
 /// Who restarted the system on purpose in that time, if anyone did.
 pub fn planned_restart(_from: chrono::DateTime<chrono::Local>, _to: chrono::DateTime<chrono::Local>) -> Option<String> {
     None

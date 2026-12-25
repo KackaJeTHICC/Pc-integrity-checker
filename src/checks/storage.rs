@@ -287,60 +287,8 @@ impl Check for SurfaceTest {
         let drives = chosen(ctx);
         anyhow::ensure!(!drives.is_empty(), "No drives to test.");
         let percent = ctx.opts.surface_percent.clamp(1, 100);
-        let mut covered = vec![];
-        for (n, d) in drives.iter().enumerate() {
-            if ctx.cancelled() {
-                break;
-            }
-            let name = d.label();
-            let before = platform::smart(d);
-            if before.as_ref().is_some_and(|h| h.failing == Some(true)) {
-                out.advise(
-                    Status::Fail,
-                    format!("{name} was left alone because it says it is failing"),
-                    "Hours of reading could finish it off.",
-                    "Back up this drive now and replace it.",
-                );
-                continue;
-            }
-            let source = match DirectFile::open_drive(&d.path) {
-                Ok(f) => f,
-                Err(e) => {
-                    out.add(Status::Unknown, format!("Could not open {name}"), e.to_string());
-                    continue;
-                }
-            };
-            ctx.log(format!("Reading {name}"));
-            ctx.set_map(Some(DriveMap { title: name.clone(), tiles: vec![Tile::Untouched; TILES] }));
-            let workers = if d.rotational || ["USB", "Card"].contains(&d.bus.as_str()) { 1 } else { 4 };
-            let slow = Duration::from_millis(if d.rotational { 1000 } else { 700 });
-            let goal = blocks(d.size, percent).len() as u64 * BLOCK;
-            let begin = Instant::now();
-            let s = scan(&source, d.size, d.sector.max(512) as u64, percent, workers, slow, &|| ctx.cancelled(), &|done, tile, state| {
-                let part = (done as f64 / goal as f64).min(1.0);
-                let time = begin.elapsed().as_secs_f64();
-                let rate = done as f64 / time.max(0.001);
-                ctx.set_tile(tile, state);
-                ctx.progress(
-                    (n as f64 + part) / drives.len() as f64,
-                    format!("{name}: {:.1}%, {}/s, {} left", part * 100.0, bytes(rate as u64), duration(time / part.max(1e-6) - time)),
-                );
-            });
-            covered.push(format!("{}: {} of {}", d.model, bytes(s.read.min(d.size)), bytes(d.size)));
-            describe(&name, d, &s, out);
-            if s.read < goal.min(d.size) && !s.gone && !s.gave_up && !ctx.cancelled() {
-                out.add(Status::Unknown, format!("{name} was not read to the end"), format!("Only {} of {}. Close some programs to free memory and try again.", bytes(s.read), bytes(goal.min(d.size))));
-            }
-            if let (Some(a), Some(b)) = (before, platform::smart(d)) {
-                smart::judge_change(&name, &a, &b, out);
-            }
-            out.fact(
-                &d.model,
-                format!("{} read in {}", bytes(s.read.min(d.size)), duration(begin.elapsed().as_secs_f64())),
-            );
-        }
-        let any = !covered.is_empty();
-        out.coverage = Some(covered.join("; "));
+        read_all(ctx, &drives, percent).into_iter().for_each(|r| out.merge(r));
+        let any = out.coverage.is_some();
         if percent < 100 && any {
             out.add(
                 Status::Info,
@@ -350,6 +298,112 @@ impl Check for SurfaceTest {
         }
         Ok(())
     }
+}
+
+/// Reads all drives and returns the result of each.
+fn read_all(ctx: &Ctx, drives: &[Drive], percent: u32) -> Vec<Outcome> {
+    ctx.set_maps(drives.iter().map(|d| DriveMap { title: d.label(), tiles: vec![Tile::Untouched; TILES] }).collect());
+    // The run takes as long as the slowest drive, so that one sets the bar.
+    let parts = Mutex::new(vec![(0f64, "starting".to_string()); drives.len()]);
+    let report = |n: usize, part: f64, text: String| {
+        let mut p = parts.lock().unwrap_or_else(|e| e.into_inner());
+        ctx.set_map_title(n, format!("{}: {text}", drives[n].label()));
+        p[n] = (part, text);
+        let least = p.iter().map(|p| p.0).fold(1.0, f64::min);
+        // Every drive is named, because this line is what a crash leaves behind.
+        let lines: Vec<String> = p.iter().zip(drives).filter(|(p, _)| p.0 < 1.0).map(|(p, d)| format!("{}: {}", d.label(), p.1)).collect();
+        drop(p);
+        ctx.progress(least, lines.join("\n"));
+    };
+    // Drives don't slow each other down, so read them all at the same time.
+    std::thread::scope(|s| {
+        let report = &report;
+        let jobs: Vec<_> = drives.iter().enumerate().map(|(n, d)| s.spawn(move || read_drive(ctx, n, d, percent, &|part, text| report(n, part, text)))).collect();
+        jobs.into_iter()
+            .zip(drives)
+            .map(|(j, d)| {
+                j.join().unwrap_or_else(|_| {
+                    let mut out = Outcome::default();
+                    out.add(Status::Unknown, format!("{}: the test crashed inside the app", d.label()), "");
+                    out
+                })
+            })
+            .collect()
+    })
+}
+
+/// Reads one drive from start to end and judges what came back.
+fn read_drive(ctx: &Ctx, map: usize, d: &Drive, percent: u32, report: &(dyn Fn(f64, String) + Sync)) -> Outcome {
+    let mut out = Outcome::default();
+    let name = d.label();
+    let before = platform::smart(d);
+    if before.as_ref().is_some_and(|h| h.failing == Some(true)) {
+        out.advise(
+            Status::Fail,
+            format!("{name} was left alone because it says it is failing"),
+            "Hours of reading could finish it off.",
+            "Back up this drive now and replace it.",
+        );
+        report(1.0, "left alone".into());
+        return out;
+    }
+    let source = match DirectFile::open_drive(&d.path) {
+        Ok(f) => f,
+        Err(e) => {
+            out.add(Status::Unknown, format!("Could not open {name}"), e.to_string());
+            report(1.0, "could not be opened".into());
+            return out;
+        }
+    };
+    ctx.log(format!("Reading {name}"));
+    let workers = if d.rotational || ["USB", "Card"].contains(&d.bus.as_str()) { 1 } else { 4 };
+    let slow = Duration::from_millis(if d.rotational { 1000 } else { 700 });
+    let goal = (blocks(d.size, percent).len() as u64 * BLOCK).min(d.size);
+    let begin = Instant::now();
+    let done = AtomicBool::new(false);
+    let (s, hottest) = std::thread::scope(|t| {
+        let heat = t.spawn(|| {
+            let mut hottest = None;
+            let mut next = Instant::now();
+            while !done.load(Ordering::Relaxed) {
+                if Instant::now() >= next {
+                    hottest = hottest.max(platform::smart(d).and_then(|h| h.temperature));
+                    next = Instant::now() + Duration::from_secs(30);
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            hottest.max(platform::smart(d).and_then(|h| h.temperature))
+        });
+        let s = scan(&source, d.size, d.sector.max(512) as u64, percent, workers, slow, &|| ctx.cancelled(), &|read, tile, state| {
+            let part = (read as f64 / goal as f64).min(1.0);
+            let time = begin.elapsed().as_secs_f64();
+            ctx.set_tile(map, tile, state);
+            // The end is only reached after the slow spots were read again.
+            report(part.min(0.999), format!("{:.1}%, {}/s, {} left", part * 100.0, bytes((read as f64 / time.max(0.001)) as u64), duration(time / part.max(1e-6) - time)));
+        });
+        done.store(true, Ordering::Relaxed);
+        (s, heat.join().ok().flatten())
+    });
+    report(1.0, format!("finished in {}", duration(begin.elapsed().as_secs_f64())));
+    out.coverage = Some(format!("{}: {} of {}", d.model, bytes(s.read.min(d.size)), bytes(d.size)));
+    describe(&name, d, &s, &mut out);
+    if s.read < goal && !s.gone && !s.gave_up && !ctx.cancelled() {
+        out.add(Status::Unknown, format!("{name} was not read to the end"), format!("Only {} of {}. Close some programs to free memory and try again.", bytes(s.read), bytes(goal)));
+    }
+    if let (Some(a), Some(b)) = (&before, platform::smart(d)) {
+        smart::judge_change(&name, a, &b, &mut out);
+    }
+    let mut text = format!("{} read in {}", bytes(s.read.min(d.size)), duration(begin.elapsed().as_secs_f64()));
+    if let Some(t) = hottest {
+        text += &format!(", up to {t} °C");
+        // Already too warm before the test: the health check says that.
+        let limit = smart::too_hot(d.rotational);
+        if t >= limit && before.and_then(|h| h.temperature).is_some_and(|b| b < limit) {
+            out.advise(Status::Warn, format!("{name} heated up to {t} °C while being read"), "", "Improve the airflow over it or add a heatsink.");
+        }
+    }
+    out.fact(&d.model, text);
+    out
 }
 
 fn describe(name: &str, d: &Drive, s: &Surface, out: &mut Outcome) {
@@ -879,6 +933,36 @@ mod tests {
         let mut d = Fake::new(64 * BLOCK);
         d.dies_after = Some(5);
         assert!(d.scan(100).gone);
+    }
+
+    #[test]
+    fn several_drives_are_read_at_once_and_judged_apart() {
+        // A plain file opens the same way a drive does.
+        let path = std::env::temp_dir().join(format!("pcic-drive-{}.bin", std::process::id()));
+        std::fs::write(&path, vec![7u8; 3 * BLOCK as usize]).unwrap();
+        let drive = |path: &str, size| Drive {
+            path: path.into(),
+            model: "Test".into(),
+            serial: String::new(),
+            firmware: String::new(),
+            bus: "Test".into(),
+            size,
+            sector: 4096,
+            rotational: false,
+            removable: false,
+        };
+        let real = path.to_string_lossy().into_owned();
+        let ctx = Ctx::new(Options::deep());
+        let r = read_all(&ctx, &[drive(&real, 3 * BLOCK), drive("/no/such/drive", BLOCK), drive(&real, 5 * BLOCK)], 100);
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(r[0].worst(), Status::Pass, "{:?}", r[0]);
+        assert_eq!(r[1].worst(), Status::Unknown);
+        assert_eq!(r[2].worst(), Status::Fail, "the last blocks are missing");
+        let live = ctx.live();
+        assert_eq!(live.maps.len(), 3);
+        assert_eq!(live.fraction, 1.0);
+        assert!(live.maps[0].tiles.contains(&Tile::Good) && live.maps[2].tiles.contains(&Tile::Bad));
+        assert!(live.maps[0].title.contains("finished"));
     }
 
     #[test]

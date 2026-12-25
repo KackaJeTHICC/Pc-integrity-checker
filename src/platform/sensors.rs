@@ -143,8 +143,10 @@ impl GpuWatch {
         GpuWatch(Sampler::start(|wait| {
             let nvidia = nvml::Nvml::open();
             let mut list: Vec<(String, Trace)> = vec![];
+            let mut last = false;
             loop {
-                let more = wait(Duration::from_secs(1));
+                // The first reading comes before the load, so that nothing counted
+                // during the test is missed.
                 let mut now = nvidia.as_ref().map(|n| n.read()).unwrap_or_default();
                 now.extend(super::gpu_sensors(nvidia.is_some()));
                 for s in &now {
@@ -157,9 +159,10 @@ impl GpuWatch {
                         }
                     }
                 }
-                if !more {
+                if last {
                     return list;
                 }
+                last = !wait(Duration::from_secs(1));
             }
         }))
     }

@@ -47,6 +47,7 @@ pub fn checks() -> Vec<Arc<dyn Check>> {
         Simple { id: "overview", name: "System overview", category: Overview, about: "Lists the main parts of this PC and flags an old BIOS.", run: overview },
         Simple { id: "ram-modules", name: "RAM modules and speed", category: Memory, about: "Looks at each stick: rated speed against actual speed, mixed kits, single channel, memory hidden from Windows.", run: modules },
         Simple { id: "history", name: "Crash and error history", category: System, about: "Searches 90 days of the Windows log for hardware errors, blue screens, sudden power loss, drive resets and graphics driver hangs.", run: history },
+        Simple { id: "app-crashes", name: "Program crashes", category: System, about: "Looks through 30 days of crashed programs. Many different programs crashing on bad memory access is a typical sign of faulty RAM or an unstable CPU.", run: app_crashes },
         Simple { id: "devices", name: "Devices with problems", category: Devices, about: "Finds devices that failed to start, lack a driver or could not be recognised, USB included.", run: devices },
         Simple { id: "pcie", name: "PCIe links", category: Devices, about: "Compares the lanes and speed each PCIe device uses with what it supports. Devices slow their link when idle, so graphics cards are measured again under load.", run: pcie },
         Simple { id: "usb", name: "USB speed", category: Devices, about: "Finds USB 3 devices that run at USB 2 speed because of the port, the cable or a hub.", run: usb_speed },
@@ -128,6 +129,9 @@ fn overview(_: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
                 format!("Search the maker's support page for \"{board}\". Update only if a newer version fixes something you need, and never during a storm or on a low battery."),
             );
         }
+    }
+    if crate::platform::on_battery() {
+        out.add(Status::Warn, "The PC runs on battery", "Plug in the charger. On battery the PC slows down, and it may shut off in the middle of a test.");
     }
     if let Some(boot) = crate::platform::boot_time() {
         let days = (Local::now() - boot).num_days();
@@ -262,6 +266,30 @@ fn history(ctx: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
     out.coverage = Some(format!("Last {DAYS} days, or as far back as the log goes"));
     if out.worst() < Status::Warn || out.findings.is_empty() {
         out.add(Status::Pass, "No serious hardware errors in the log", "");
+    }
+    Ok(())
+}
+
+fn app_crashes(_: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
+    const DAYS: i64 = 30;
+    let since = Local::now() - chrono::Duration::days(DAYS);
+    let events = query::log_events("Application", "Provider[@Name='Application Error'] and EventID=1000", since, 5000)?;
+    let c = parse::crashes(&events);
+    out.coverage = Some(format!("Last {DAYS} days"));
+    for (name, n) in c.programs.iter().take(15) {
+        out.fact(name, plural(*n, "crash", "crashes"));
+    }
+    if c.programs.is_empty() {
+        out.add(Status::Pass, "No program crashed", "");
+    } else if c.suspicious >= 5 {
+        out.advise(
+            Status::Warn,
+            format!("{} different programs crashed in a way bad hardware causes", c.suspicious),
+            "They touched wrong memory addresses or hit invalid instructions. One program doing that has a bug. Many doing it share a cause.",
+            "Run the RAM test and the CPU tests in deep mode. Remove any overclock and XMP or EXPO profile first if they fail.",
+        );
+    } else {
+        out.add(Status::Info, format!("{} crashed {}", plural(c.programs.len(), "program", "programs"), plural(c.total, "time", "times")), "Few programs, so this looks like bugs in them, not like bad hardware.");
     }
     Ok(())
 }
@@ -516,7 +544,8 @@ fn network(ctx: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
 }
 
 fn clock(_: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
-    let r = net::https_get("www.microsoft.com", "/robots.txt")?;
+    // The address Windows itself uses to test the connection.
+    let r = net::http_get("www.msftconnecttest.com", "/connecttest.txt").or_else(|_| net::https_get("www.microsoft.com", "/robots.txt"))?;
     let server = chrono::DateTime::parse_from_rfc2822(&r.date)?;
     let off = (Utc::now() - server.to_utc()).num_seconds();
     if off.abs() > 120 {
@@ -769,12 +798,36 @@ fn apps(ctx: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
         .args(["upgrade", "--disable-interactivity"])
         .creation_flags(0x0800_0000)
         .stdin(std::process::Stdio::null())
-        .output();
-    let Ok(run) = run else {
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn();
+    let Ok(mut run) = run else {
         out.add(Status::Unknown, "The Windows package manager (winget) is not installed", "Get \"App Installer\" from the Microsoft Store to use this check.");
         return Ok(());
     };
-    let text = String::from_utf8_lossy(&run.stdout).into_owned();
+    let pipe = run.stdout.take();
+    let reader = std::thread::spawn(move || {
+        let mut all = vec![];
+        if let Some(mut p) = pipe {
+            let _ = std::io::Read::read_to_end(&mut p, &mut all);
+        }
+        all
+    });
+    // It can hang on a bad connection, so it gets a time limit.
+    let begin = Instant::now();
+    let status = loop {
+        if let Some(s) = run.try_wait()? {
+            break s;
+        }
+        if ctx.cancelled() || begin.elapsed() > Duration::from_secs(180) {
+            let _ = run.kill();
+            let _ = run.wait();
+            out.add(Status::Unknown, "winget did not finish in time", "");
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let text = String::from_utf8_lossy(&reader.join().unwrap_or_default()).into_owned();
     // The table starts under a line of dashes in every language.
     let rows: Vec<&str> = text
         .lines()
@@ -783,7 +836,7 @@ fn apps(ctx: &Ctx, out: &mut Outcome) -> anyhow::Result<()> {
         .take_while(|l| !l.trim().is_empty())
         .filter(|l| l.split_whitespace().count() >= 4)
         .collect();
-    if rows.is_empty() && !run.status.success() {
+    if rows.is_empty() && !status.success() {
         out.add(Status::Unknown, "winget gave no answer", "Run \"winget upgrade\" once in a terminal and accept its terms, then try again.");
     } else if rows.is_empty() {
         out.add(Status::Pass, "winget knows no newer version of your programs", "");
