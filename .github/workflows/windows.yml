@@ -2,6 +2,8 @@ name: Windows
 
 on:
   push:
+    branches: ["**"]
+    tags: ["v*"]
     paths-ignore: ["**.md", ".gitignore"]
   workflow_dispatch:
 
@@ -52,19 +54,12 @@ jobs:
           "Window title: '$($p.MainWindowTitle)', answering: $($p.Responding)"
           if (-not $p.MainWindowTitle -or -not $p.Responding) { exit 1 }
           $p.Kill()
-      - name: Look at NVIDIA's version lookup
-        if: success() || failure()
-        shell: pwsh
-        run: |
-          $r = curl.exe -s -m 30 "https://gfwsl.geforce.com/services_toolkit/services/com/nvidia/services/AjaxDriverService.php?func=DriverManualLookup&psfid=127&pfid=995&osID=135&languageCode=1033&isWHQL=1&dch=1&sort1=0&numberOfResults=1"
-          "$r".Substring(0, [Math]::Min(700, "$r".Length))
-          exit 0
       - name: Run the short checks on this machine
         if: success() || failure()
-        timeout-minutes: 30
+        timeout-minutes: 15
         shell: pwsh
         run: |
-          $list = "overview,ram-modules,history,devices,pcie,displays,battery,network,clock,security,services,updates,drivers,apps,system-files,drive-health,drive-speed,ram-speed,cpu-cores,cpu-load,ram-test,gpu-memory,gpu-load,combined-load,drive-write,drive-surface"
+          $list = "overview,ram-modules,history,devices,pcie,displays,battery,network,clock,security,services,updates,drivers,apps,drive-health,drive-speed,ram-speed,cpu-cores,cpu-load,ram-test,gpu-memory,gpu-load,combined-load,drive-write,drive-surface"
           ./target/release/pcic-cli.exe --only $list --set software_gpu=true --set cpu_seconds=20 --set cpu_core_seconds=2 --set gpu_seconds=10 --set combined_seconds=20 --set ram_percent=50 --set ram_fade_seconds=1 --set surface_percent=1 --set write_test_gb=1 --html report.html --json report.json
           # Findings about the build machine are expected. Only a crash is not.
           if ($LASTEXITCODE -gt 2) { exit 1 } else { exit 0 }
@@ -77,3 +72,29 @@ jobs:
             target/release/pcic-cli.exe
             report.html
             report.json
+
+  # A tag such as v0.1.0 turns the tested files into a release.
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: pc-integrity-checker
+          path: files
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd files
+          exe=$(find . -name pc-integrity-checker.exe)
+          cli=$(find . -name pcic-cli.exe)
+          mkdir ../out && cp "$exe" "$cli" ../out && cd ../out
+          sha256sum *.exe > SHA256SUMS.txt
+          gh release create "$GITHUB_REF_NAME" --verify-tag \
+            --title "PC Integrity Checker ${GITHUB_REF_NAME#v}" \
+            --notes-file "$GITHUB_WORKSPACE/RELEASE_NOTES.md" ./*

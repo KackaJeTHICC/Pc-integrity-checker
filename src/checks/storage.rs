@@ -534,7 +534,7 @@ impl Check for FreeSpaceTest {
                 }
             };
             covered.push(format!("{} {}", v.label, bytes(r.verified)));
-            out.fact(&v.label, format!("{} written and read back in {}", bytes(r.verified), duration(begin.elapsed().as_secs_f64())));
+            out.fact(format!("Drive {}", v.label.trim_end_matches(':')), format!("{} written and read back in {}", bytes(r.verified), duration(begin.elapsed().as_secs_f64())));
             if !r.wrong.is_empty() {
                 out.advise(
                     Status::Fail,
