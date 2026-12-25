@@ -21,7 +21,7 @@ If the PC crashes during a test, the next start says which test it died in.
 
 ## Use
 
-1. Start `pc-integrity-checker.exe` and allow administrator rights. Windows warns about an unknown publisher because the file is not signed.
+1. Download `pc-integrity-checker.exe` from the [releases page](https://github.com/KackaJeTHICC/Pc-integrity-checker/releases), start it and allow administrator rights. Windows warns about an unknown publisher because the file is not signed.
 2. Pick **Quick** for a first look or **Deep** for the real thing. Deep reads every sector of every drive, so let it run overnight.
 3. Close other programs first. The less RAM they use, the more gets tested.
 4. **Save report** puts a web page and a JSON file in your Documents folder. Every run is also kept in `%LOCALAPPDATA%\PC Integrity Checker\reports`.
@@ -48,7 +48,7 @@ cargo build --release
 cargo test --release
 ```
 
-The programs end up in `target/release`. GitHub also builds them on every push: open the newest run under Actions and download `pc-integrity-checker` at the bottom.
+The programs end up in `target/release`. GitHub builds and tests every push on Windows. A tag such as `v0.1.0` also publishes a release from the tested files, with the text of `RELEASE_NOTES.md`.
 
 `pc-integrity-checker.exe` is the window and asks for administrator rights. `pcic-cli.exe` is the command line version; see `pcic-cli --help`.
 
