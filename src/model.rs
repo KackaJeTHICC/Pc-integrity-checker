@@ -162,10 +162,32 @@ pub struct RunReport {
     pub finished: Option<chrono::DateTime<chrono::Local>>,
     pub mode: String,
     pub cancelled: bool,
+    /// How often the run was interrupted and continued.
+    #[serde(default)]
+    pub resumed: u32,
+    /// Time between an interruption and going on.
+    #[serde(default)]
+    pub paused_seconds: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub options: Option<Options>,
     pub results: Vec<CheckResult>,
 }
 
 impl RunReport {
+    pub fn new(mode: impl Into<String>) -> Self {
+        RunReport {
+            app_version: env!("CARGO_PKG_VERSION").into(),
+            started: chrono::Local::now(),
+            finished: None,
+            mode: mode.into(),
+            cancelled: false,
+            resumed: 0,
+            paused_seconds: 0.0,
+            options: None,
+            results: vec![],
+        }
+    }
+
     pub fn worst(&self) -> Status {
         self.results.iter().map(|r| r.status).max().unwrap_or(Status::Unknown)
     }

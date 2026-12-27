@@ -49,14 +49,18 @@ table{border-collapse:collapse;width:100%;border-top:1px solid var(--line)}td{pa
 pub fn html(r: &RunReport) -> String {
     let mut h = String::new();
     let when = r.started.format("%Y-%m-%d %H:%M");
-    let took = r.finished.map_or(0.0, |f| (f - r.started).num_seconds() as f64);
+    let took = r.finished.map_or(0.0, |f| (f - r.started).num_seconds() as f64 - r.paused_seconds);
     let _ = write!(
         h,
         "<!doctype html><html lang=\"en\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width\"><title>PC check {when}</title><style>{STYLE}</style><main><h1>{}</h1><p class=\"sub\">{} check on {when}, {}{}. PC Integrity Checker {}.</p>",
         escape(&headline(r)),
         escape(&r.mode),
         duration(took),
-        if r.cancelled { ", stopped early" } else { "" },
+        match (r.cancelled, r.resumed) {
+            (true, _) => ", stopped early",
+            (_, 0) => "",
+            _ => " of testing, with breaks",
+        },
         escape(&r.app_version),
     );
     for category in Category::ALL {
@@ -128,11 +132,12 @@ pub const LIMITS: [&str; 7] = [
     "A pass means no error showed up in the time given. Faults that come and go need long or repeated runs.",
 ];
 
-/// Saves both formats and returns the path of the HTML page.
+/// Saves every format and returns the path of the HTML page.
 pub fn save(r: &RunReport, dir: &Path) -> io::Result<PathBuf> {
     std::fs::create_dir_all(dir)?;
     let name = format!("pc-check-{}", r.started.format("%Y-%m-%d-%H%M%S"));
     std::fs::write(dir.join(format!("{name}.json")), json(r))?;
+    std::fs::write(dir.join(format!("{name}-for-ai.md")), crate::ai::text(r))?;
     let page = dir.join(format!("{name}.html"));
     std::fs::write(&page, html(r))?;
     Ok(page)
@@ -155,11 +160,6 @@ mod tests {
 
     fn report() -> RunReport {
         RunReport {
-            app_version: "0".into(),
-            started: chrono::Local::now(),
-            finished: None,
-            mode: "Quick".into(),
-            cancelled: false,
             results: vec![CheckResult {
                 id: "x".into(),
                 name: "Drive <b>".into(),
@@ -170,6 +170,7 @@ mod tests {
                 findings: vec![Finding { status: Status::Fail, title: "<script>alert(1)</script>".into(), detail: "a & b".into(), advice: Some("replace".into()) }],
                 facts: vec![("k".into(), "v".into())],
             }],
+            ..RunReport::new("Quick")
         }
     }
 

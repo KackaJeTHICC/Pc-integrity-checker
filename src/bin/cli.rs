@@ -1,7 +1,8 @@
 //! Command line version, for scripts and for machines without a screen.
 
 use pcic::model::{Options, Status};
-use pcic::{checks, engine::Run, journal, report, util};
+use pcic::engine::{Places, Run};
+use pcic::{ai, checks, journal, report, resume, util};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -14,8 +15,10 @@ const HELP: &str = "PC Integrity Checker, command line version
   --skip a,b,c       Leave these out
   --set name=value   Change one setting, for example --set ram_passes=2
   --settings         Show the settings of the chosen mode
+  --resume           Go on with the newest unfinished run, with its own settings
   --html FILE        Save the report as a web page
   --json FILE        Save the report as JSON
+  --ai FILE          Save the report as text for an AI assistant
 
 Run as administrator, or the drive tests can't work.
 Exit code: 0 clean, 1 warnings or missing answers, 2 failures, 3 bad usage.";
@@ -33,9 +36,10 @@ fn main() -> ExitCode {
 fn run() -> anyhow::Result<ExitCode> {
     let mut opts = Options::quick();
     let mut list = checks::all();
-    let (mut page, mut data) = (None, None);
+    let (mut page, mut data, mut text) = (None, None, None);
     let mut changes: Vec<(String, String)> = vec![];
     let mut show = false;
+    let mut go_on = false;
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| anyhow::anyhow!("{arg} needs a value"));
@@ -64,6 +68,8 @@ fn run() -> anyhow::Result<ExitCode> {
             "--settings" => show = true,
             "--html" => page = Some(value()?),
             "--json" => data = Some(value()?),
+            "--ai" => text = Some(value()?),
+            "--resume" => go_on = true,
             "--help" | "-h" => {
                 println!("{HELP}");
                 return Ok(ExitCode::SUCCESS);
@@ -82,7 +88,7 @@ fn run() -> anyhow::Result<ExitCode> {
         return Ok(ExitCode::SUCCESS);
     }
 
-    match journal::leftover(&journal::path()) {
+    match journal::leftover(&journal::path(), &resume::dir()) {
         journal::Leftover::Nothing => {}
         journal::Leftover::StillRunning => anyhow::bail!("Another copy is already testing this PC."),
         journal::Leftover::Interrupted(r, _) => {
@@ -93,8 +99,19 @@ fn run() -> anyhow::Result<ExitCode> {
         }
     }
 
-    let mut run = Run::start(list, opts, Some(journal::path()), Some(report::archive_dir()));
-    let mut shown = 0;
+    let mut waiting = resume::list(&resume::dir());
+    let mut run = if go_on {
+        anyhow::ensure!(!waiting.is_empty(), "There is no unfinished run.");
+        let u = waiting.remove(0);
+        println!("Going on with the {} check from {}: {}\n", u.plan.opts.mode.to_lowercase(), u.report.started.format("%Y-%m-%d %H:%M"), u.summary());
+        Run::resume(u, Places::standard())
+    } else {
+        if let Some(u) = waiting.first() {
+            println!("An unfinished run from {} is waiting. Use --resume to go on with it.\n", u.report.started.format("%Y-%m-%d %H:%M"));
+        }
+        Run::start(list, opts, Places::standard())
+    };
+    let mut shown = run.ctx.live().results.len();
     let mut last = String::new();
     loop {
         let done = run.finished();
@@ -132,6 +149,9 @@ fn run() -> anyhow::Result<ExitCode> {
     }
     if let Some(p) = data {
         std::fs::write(p, report::json(&r))?;
+    }
+    if let Some(p) = text {
+        std::fs::write(p, ai::text(&r))?;
     }
     if let Some(e) = run.ctx.live().save_error {
         eprintln!("Could not keep a copy of the report: {e}");

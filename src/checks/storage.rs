@@ -6,8 +6,10 @@
 use crate::engine::{Check, Ctx, DriveMap, Tile};
 use crate::history::{self, History};
 use crate::model::*;
-use crate::platform::{self, DirectFile, Drive, LockedMem, smart};
+use crate::platform::{self, DirectFile, Drive, LockedMem, smart, smart::Health};
 use crate::util::{bytes, duration, mix, plural};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::io;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -35,7 +37,7 @@ impl Source for DirectFile {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct BadSpot {
     pub offset: u64,
     pub len: u64,
@@ -44,7 +46,9 @@ pub struct BadSpot {
     pub error: String,
 }
 
-#[derive(Default, Debug)]
+/// What reading a drive has shown so far. Also the starting point for going on.
+#[derive(Clone, Default, Debug, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Surface {
     pub read: u64,
     pub bad: Vec<BadSpot>,
@@ -52,8 +56,55 @@ pub struct Surface {
     pub slow: Vec<(u64, Duration)>,
     pub gave_up: bool,
     pub gone: bool,
-    /// Throughput of each finished tile in bytes per second.
-    pub speeds: Vec<f64>,
+    /// Everything was read, and the slow spots a second time.
+    pub finished: bool,
+    /// Blocks done without a gap, counted from the start of the list.
+    next: usize,
+    /// Blocks that took long once: list position, offset, length.
+    suspects: Vec<(usize, u64, u64)>,
+    /// Time all good reads took together.
+    busy: f64,
+    pub seconds: f64,
+}
+
+/// The read of one drive, as kept for going on after an interruption.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DriveProgress {
+    pub drive: Drive,
+    percent: u32,
+    pub surface: Surface,
+    /// Health data from before the first read.
+    health: Option<Health>,
+    hottest: Option<i64>,
+}
+
+impl DriveProgress {
+    fn new(drive: &Drive, percent: u32) -> Self {
+        DriveProgress { drive: drive.clone(), percent, surface: Surface::default(), health: None, hottest: None }
+    }
+
+    /// Bytes to read in total.
+    fn goal(&self) -> u64 {
+        (blocks(self.drive.size, self.percent).len() as u64 * BLOCK).min(self.drive.size)
+    }
+
+    /// Share already read, from 0 to 1.
+    pub fn part(&self) -> f64 {
+        (self.surface.read as f64 / self.goal().max(1) as f64).min(1.0)
+    }
+
+    fn tiles(&self) -> Vec<Tile> {
+        let mut all = vec![Tile::Untouched; TILES];
+        let mut set = |offset: u64, tile| {
+            if let Some(t) = all.get_mut((offset as u128 * TILES as u128 / self.drive.size.max(1) as u128) as usize) {
+                *t = tile;
+            }
+        };
+        blocks(self.drive.size, self.percent).iter().take(self.surface.next).for_each(|b| set(b * BLOCK, Tile::Good));
+        self.surface.slow.iter().for_each(|s| set(s.0, Tile::Slow));
+        self.surface.bad.iter().for_each(|b| set(b.offset, Tile::Bad));
+        all
+    }
 }
 
 /// Block offsets to read: all of them, or an even sample that always includes
@@ -108,15 +159,21 @@ pub fn scan(
     percent: u32,
     workers: usize,
     slow_after: Duration,
+    mut from: Surface,
     stop: &(dyn Fn() -> bool + Sync),
-    tick: &(dyn Fn(u64, usize, Tile) + Sync),
+    tick: &(dyn Fn(&Surface, usize, Tile) + Sync),
 ) -> Surface {
+    if from.finished || from.gone || from.gave_up {
+        return from;
+    }
     let list = blocks(size, percent);
-    let next = AtomicU64::new(0);
+    // Blocks past the first gap are read again.
+    from.next = from.next.min(list.len());
+    from.read = list[..from.next].iter().map(|b| BLOCK.min(size - b * BLOCK)).sum();
+    let next = AtomicU64::new(from.next as u64);
     let halt = AtomicBool::new(false);
-    let out = Mutex::new(Surface::default());
-    // Reads that took long once: list position, offset, length.
-    let suspects = Mutex::new(vec![]);
+    // The state, blocks done past a gap, and the speed of each good read.
+    let out = Mutex::new((from, BTreeSet::new(), vec![]));
     std::thread::scope(|s| {
         for _ in 0..workers {
             s.spawn(|| {
@@ -135,11 +192,10 @@ pub fn scan(
                     let took = begin.elapsed();
                     let mut tile = Tile::Good;
                     let mut found = vec![];
+                    let mut slow = false;
                     match read {
                         Ok(n) if n as u64 == len => {
-                            if took > slow_after {
-                                suspects.lock().unwrap_or_else(|e| e.into_inner()).push((i, offset, len));
-                            }
+                            slow = took > slow_after;
                         }
                         _ => {
                             tile = Tile::Bad;
@@ -165,39 +221,56 @@ pub fn scan(
                             }
                         }
                     }
-                    let done = {
-                        let mut o = out.lock().unwrap_or_else(|e| e.into_inner());
-                        o.read += len;
-                        // A whole block without one readable sector, twice, means
-                        // the drive dropped off, not that it has bad sectors.
-                        let dead = found.iter().filter(|b| !b.recovered).map(|b| b.len).sum::<u64>();
-                        if (dead >= len || found.len() >= MAX_BAD) && src.read_at(&mut buf[..sector as usize], 0).is_err() {
-                            o.gone = true;
-                            halt.store(true, Ordering::Relaxed);
+                    let mut guard = out.lock().unwrap_or_else(|e| e.into_inner());
+                    let (o, ahead, speeds) = &mut *guard;
+                    o.read += len;
+                    // A bad block whose search was cut short is read again when
+                    // the run goes on.
+                    if tile == Tile::Good || !stop() {
+                        ahead.insert(i);
+                        while ahead.remove(&o.next) {
+                            o.next += 1;
                         }
+                    }
+                    if slow && o.suspects.len() < MAX_RECHECK && !o.suspects.iter().any(|s| s.0 == i) {
+                        o.suspects.push((i, offset, len));
+                    }
+                    // A whole block without one readable sector, twice, means
+                    // the drive dropped off, not that it has bad sectors.
+                    let dead = found.iter().filter(|b| !b.recovered).map(|b| b.len).sum::<u64>();
+                    if (dead >= len || found.len() >= MAX_BAD) && src.read_at(&mut buf[..sector as usize], 0).is_err() {
+                        o.gone = true;
+                        halt.store(true, Ordering::Relaxed);
+                    }
+                    if !found.is_empty() {
+                        o.bad.retain(|b| b.offset < offset || b.offset >= offset + len);
                         o.bad.append(&mut found);
-                        if o.bad.len() >= MAX_BAD {
-                            o.gave_up = true;
-                            halt.store(true, Ordering::Relaxed);
-                        }
-                        if tile == Tile::Good {
-                            o.speeds.push(len as f64 / took.as_secs_f64().max(1e-9));
-                        }
-                        o.read
-                    };
-                    tick(done, (offset as u128 * TILES as u128 / size as u128) as usize, tile);
+                    }
+                    if o.bad.len() >= MAX_BAD {
+                        o.gave_up = true;
+                        halt.store(true, Ordering::Relaxed);
+                    }
+                    if tile == Tile::Good {
+                        o.busy += took.as_secs_f64();
+                        speeds.push(len as f64 / took.as_secs_f64().max(1e-9));
+                    }
+                    tick(o, (offset as u128 * TILES as u128 / size as u128) as usize, tile);
                 }
             });
         }
     });
-    let mut o = out.into_inner().unwrap_or_else(|e| e.into_inner());
-    let mut suspects = suspects.into_inner().unwrap_or_else(|e| e.into_inner());
+    let (mut o, _, mut speeds) = out.into_inner().unwrap_or_else(|e| e.into_inner());
     if !o.gone && !o.gave_up {
-        suspects.sort_unstable();
-        o.slow = recheck(src, size, &list, &suspects, slow_after, &o.speeds, stop);
-        for (offset, _) in &o.slow {
-            tick(o.read, (*offset as u128 * TILES as u128 / size as u128) as usize, Tile::Slow);
+        if speeds.is_empty() && o.busy > 0.0 {
+            // Everything was read before the interruption.
+            speeds.push(o.read as f64 / o.busy);
         }
+        o.suspects.sort_unstable();
+        o.slow = recheck(src, size, &list, &o.suspects, slow_after, &speeds, stop);
+        for (offset, _) in &o.slow {
+            tick(&o, (*offset as u128 * TILES as u128 / size as u128) as usize, Tile::Slow);
+        }
+        o.finished = o.next == list.len() && !stop();
     }
     o.bad.sort_by_key(|b| b.offset);
     o.slow.sort_by_key(|s| s.0);
@@ -236,7 +309,7 @@ fn recheck(
             let _ = src.read_at(buf, n * BLOCK);
         }
     }
-    for (_, offset, len) in suspects.iter().take(MAX_RECHECK) {
+    for (_, offset, len) in suspects {
         if stop() {
             break;
         }
@@ -302,7 +375,20 @@ impl Check for SurfaceTest {
 
 /// Reads all drives and returns the result of each.
 fn read_all(ctx: &Ctx, drives: &[Drive], percent: u32) -> Vec<Outcome> {
-    ctx.set_maps(drives.iter().map(|d| DriveMap { title: d.label(), tiles: vec![Tile::Untouched; TILES] }).collect());
+    // Pick up what an interrupted run already read. A drive without a serial
+    // number looks like its twin, so the same path goes first.
+    let mut before: Vec<DriveProgress> = ctx.drives().into_iter().filter(|p| p.percent == percent).collect();
+    let mut state: Vec<DriveProgress> = drives
+        .iter()
+        .map(|d| {
+            let at = before.iter().position(|p| p.drive.same(d) && p.drive.path == d.path).or_else(|| before.iter().position(|p| p.drive.same(d)));
+            at.map_or_else(|| DriveProgress::new(d, percent), |i| DriveProgress { drive: d.clone(), ..before.remove(i) })
+        })
+        .collect();
+    ctx.set_maps(state.iter().map(|p| DriveMap { title: p.drive.label(), tiles: p.tiles() }).collect());
+    // Drives that are not connected now keep their place for the next time.
+    state.extend(before.iter().cloned());
+    ctx.set_drives(state);
     // The run takes as long as the slowest drive, so that one sets the bar.
     let parts = Mutex::new(vec![(0f64, "starting".to_string()); drives.len()]);
     let report = |n: usize, part: f64, text: String| {
@@ -316,7 +402,7 @@ fn read_all(ctx: &Ctx, drives: &[Drive], percent: u32) -> Vec<Outcome> {
         ctx.progress(least, lines.join("\n"));
     };
     // Drives don't slow each other down, so read them all at the same time.
-    std::thread::scope(|s| {
+    let mut all: Vec<Outcome> = std::thread::scope(|s| {
         let report = &report;
         let jobs: Vec<_> = drives.iter().enumerate().map(|(n, d)| s.spawn(move || read_drive(ctx, n, d, percent, &|part, text| report(n, part, text)))).collect();
         jobs.into_iter()
@@ -329,62 +415,103 @@ fn read_all(ctx: &Ctx, drives: &[Drive], percent: u32) -> Vec<Outcome> {
                 })
             })
             .collect()
-    })
+    });
+    for p in &before {
+        let mut out = Outcome::default();
+        judge_before(p, &mut out);
+        if !p.surface.finished {
+            out.add(Status::Unknown, format!("{} is not connected any more", p.drive.label()), "It was there before the interruption, but was not read to the end.");
+        }
+        all.push(out);
+    }
+    all
+}
+
+/// Judges what was read before an interruption.
+fn judge_before(p: &DriveProgress, out: &mut Outcome) {
+    if p.surface.read > 0 {
+        out.coverage = Some(format!("{}: {} of {}", p.drive.model, bytes(p.surface.read), bytes(p.drive.size)));
+        describe(&p.drive.label(), &p.drive, &p.surface, out);
+    }
 }
 
 /// Reads one drive from start to end and judges what came back.
 fn read_drive(ctx: &Ctx, map: usize, d: &Drive, percent: u32, report: &(dyn Fn(f64, String) + Sync)) -> Outcome {
     let mut out = Outcome::default();
     let name = d.label();
-    let before = platform::smart(d);
-    if before.as_ref().is_some_and(|h| h.failing == Some(true)) {
+    let health = platform::smart(d);
+    let Some(earlier) = ctx.drives().into_iter().nth(map) else { return out };
+    if health.as_ref().is_some_and(|h| h.failing == Some(true)) {
         out.advise(
             Status::Fail,
             format!("{name} was left alone because it says it is failing"),
             "Hours of reading could finish it off.",
             "Back up this drive now and replace it.",
         );
+        judge_before(&earlier, &mut out);
         report(1.0, "left alone".into());
         return out;
     }
     let source = match DirectFile::open_drive(&d.path) {
         Ok(f) => f,
         Err(e) => {
+            judge_before(&earlier, &mut out);
             out.add(Status::Unknown, format!("Could not open {name}"), e.to_string());
             report(1.0, "could not be opened".into());
             return out;
         }
     };
-    ctx.log(format!("Reading {name}"));
+    let going_on = earlier.surface.read > 0;
+    ctx.log(format!("{} {name}", if going_on { "Going on with" } else { "Reading" }));
     let workers = if d.rotational || ["USB", "Card"].contains(&d.bus.as_str()) { 1 } else { 4 };
     let slow = Duration::from_millis(if d.rotational { 1000 } else { 700 });
-    let goal = (blocks(d.size, percent).len() as u64 * BLOCK).min(d.size);
+    let goal = earlier.goal();
+    let before = earlier.health.or(health);
+    ctx.set_drive(map, |p| p.health = before.clone());
+    let (first, spent) = (earlier.surface.read, earlier.surface.seconds);
     let begin = Instant::now();
     let done = AtomicBool::new(false);
     let (s, hottest) = std::thread::scope(|t| {
         let heat = t.spawn(|| {
-            let mut hottest = None;
+            let mut hottest = earlier.hottest;
             let mut next = Instant::now();
             while !done.load(Ordering::Relaxed) {
                 if Instant::now() >= next {
                     hottest = hottest.max(platform::smart(d).and_then(|h| h.temperature));
+                    ctx.set_drive(map, |p| p.hottest = hottest);
                     next = Instant::now() + Duration::from_secs(30);
                 }
                 std::thread::sleep(Duration::from_millis(100));
             }
             hottest.max(platform::smart(d).and_then(|h| h.temperature))
         });
-        let s = scan(&source, d.size, d.sector.max(512) as u64, percent, workers, slow, &|| ctx.cancelled(), &|read, tile, state| {
-            let part = (read as f64 / goal as f64).min(1.0);
-            let time = begin.elapsed().as_secs_f64();
+        let stored = Mutex::new(Instant::now());
+        let store = |s: &Surface| {
+            ctx.set_drive(map, |p| {
+                p.surface = s.clone();
+                p.surface.seconds = spent + begin.elapsed().as_secs_f64();
+            })
+        };
+        let s = scan(&source, d.size, d.sector.max(512) as u64, percent, workers, slow, earlier.surface, &|| ctx.cancelled(), &|s, tile, state| {
+            let part = (s.read as f64 / goal as f64).min(1.0);
+            let rate = s.read.saturating_sub(first) as f64 / begin.elapsed().as_secs_f64().max(0.001);
             ctx.set_tile(map, tile, state);
+            let mut last = stored.lock().unwrap_or_else(|e| e.into_inner());
+            if last.elapsed() > Duration::from_secs(1) {
+                *last = Instant::now();
+                store(s);
+            }
             // The end is only reached after the slow spots were read again.
-            report(part.min(0.999), format!("{:.1}%, {}/s, {} left", part * 100.0, bytes((read as f64 / time.max(0.001)) as u64), duration(time / part.max(1e-6) - time)));
+            report(part.min(0.999), format!("{:.1}%, {}/s, {} left", part * 100.0, bytes(rate as u64), duration(goal.saturating_sub(s.read) as f64 / rate.max(1.0))));
         });
+        store(&s);
         done.store(true, Ordering::Relaxed);
         (s, heat.join().ok().flatten())
     });
-    report(1.0, format!("finished in {}", duration(begin.elapsed().as_secs_f64())));
+    let spent = spent + begin.elapsed().as_secs_f64();
+    if !ctx.cancelled() {
+        report(1.0, format!("finished in {}", duration(spent)));
+    }
     out.coverage = Some(format!("{}: {} of {}", d.model, bytes(s.read.min(d.size)), bytes(d.size)));
     describe(&name, d, &s, &mut out);
     if s.read < goal && !s.gone && !s.gave_up && !ctx.cancelled() {
@@ -393,7 +520,7 @@ fn read_drive(ctx: &Ctx, map: usize, d: &Drive, percent: u32, report: &(dyn Fn(f
     if let (Some(a), Some(b)) = (&before, platform::smart(d)) {
         smart::judge_change(&name, a, &b, &mut out);
     }
-    let mut text = format!("{} read in {}", bytes(s.read.min(d.size)), duration(begin.elapsed().as_secs_f64()));
+    let mut text = format!("{} read in {}", bytes(s.read.min(d.size)), duration(spent));
     if let Some(t) = hottest {
         text += &format!(", up to {t} °C");
         // Already too warm before the test: the health check says that.
@@ -803,7 +930,7 @@ mod tests {
             Fake { size, bad: vec![], flaky: Mutex::default(), slow: None, cache: 0, recent: Mutex::default(), dies_after: None, reads: AtomicU64::new(0), seen: Mutex::default() }
         }
         fn scan(&self, percent: u32) -> Surface {
-            scan(self, self.size, 512, percent, 3, Duration::from_millis(30), &|| false, &|_, _, _| {})
+            scan(self, self.size, 512, percent, 3, Duration::from_millis(30), Surface::default(), &|| false, &|_, _, _| {})
         }
     }
 
@@ -898,7 +1025,7 @@ mod tests {
                 Ok(buf.len())
             }
         }
-        let s = scan(&Stick, 6 * BLOCK, 512, 100, 1, Duration::from_millis(4), &|| false, &|_, _, _| {});
+        let s = scan(&Stick, 6 * BLOCK, 512, 100, 1, Duration::from_millis(4), Surface::default(), &|| false, &|_, _, _| {});
         assert!(s.slow.is_empty() && s.read == 6 * BLOCK);
     }
 
@@ -908,8 +1035,33 @@ mod tests {
         d.bad = vec![100];
         let reads = &d.reads;
         let stop = || reads.load(Ordering::Relaxed) >= 3;
-        let s = scan(&d, d.size, 512, 100, 1, Duration::from_secs(1), &stop, &|_, _, _| {});
+        let s = scan(&d, d.size, 512, 100, 1, Duration::from_secs(1), Surface::default(), &stop, &|_, _, _| {});
         assert!(s.bad.iter().any(|b| !b.recovered), "{:?}", s.bad);
+    }
+
+    #[test]
+    fn an_interrupted_scan_goes_on_where_it_was() {
+        let mut d = Fake::new(40 * BLOCK + 1536);
+        d.bad = vec![9, 30 * BLOCK / 512 + 5];
+        d.slow = Some(3 * BLOCK / 512);
+        let blocks_read = Mutex::new(0);
+        let stop = || *blocks_read.lock().unwrap() >= 12;
+        let part = scan(&d, d.size, 512, 100, 3, Duration::from_millis(30), Surface::default(), &stop, &|_, _, _| *blocks_read.lock().unwrap() += 1);
+        assert!(!part.finished && part.next >= 12 && part.next < 20, "{}", part.next);
+        let part: Surface = serde_json::from_slice(&serde_json::to_vec(&part).unwrap()).unwrap();
+        d.seen.lock().unwrap().clear();
+        let s = scan(&d, d.size, 512, 100, 3, Duration::from_millis(30), part.clone(), &|| false, &|_, _, _| {});
+        assert!(s.finished);
+        assert_eq!(s.read, d.size, "nothing is counted twice");
+        assert_eq!(s.bad.iter().map(|b| b.offset / 512).collect::<Vec<_>>(), d.bad);
+        assert_eq!(s.slow.len(), 1, "a slow spot from the first part is still checked");
+        let seen = d.seen.lock().unwrap();
+        // The slow spot and the reads that empty the cache are allowed.
+        assert!((part.next as u64..41).all(|b| seen.contains(&(b * BLOCK))));
+        drop(seen);
+        d.reads.store(0, Ordering::Relaxed);
+        assert_eq!(scan(&d, d.size, 512, 100, 3, Duration::from_millis(30), s, &|| false, &|_, _, _| {}).read, d.size);
+        assert_eq!(d.reads.load(Ordering::Relaxed), 0, "a finished drive is not read again");
     }
 
     #[test]
@@ -963,6 +1115,14 @@ mod tests {
         assert_eq!(live.fraction, 1.0);
         assert!(live.maps[0].tiles.contains(&Tile::Good) && live.maps[2].tiles.contains(&Tile::Bad));
         assert!(live.maps[0].title.contains("finished"));
+
+        // Going on: the finished drive is done, and an unplugged one is not forgotten.
+        let state = ctx.drives();
+        assert!(state[0].surface.finished && state[0].part() == 1.0);
+        let ctx = Ctx::new(Options::deep());
+        ctx.set_drives(state);
+        let r = read_all(&ctx, &[drive("/no/such/drive", BLOCK)], 100);
+        assert_eq!(r.iter().map(Outcome::worst).collect::<Vec<_>>(), [Status::Unknown, Status::Pass, Status::Fail]);
     }
 
     #[test]
