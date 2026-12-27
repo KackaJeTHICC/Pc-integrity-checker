@@ -19,6 +19,7 @@ pub mod smart;
 
 pub use sensors::GpuWatch;
 
+use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -42,7 +43,7 @@ pub struct Cpu {
 }
 
 /// A physical drive.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Drive {
     pub path: String,
     pub model: String,
@@ -56,6 +57,11 @@ pub struct Drive {
 }
 
 impl Drive {
+    /// The same piece of hardware, even if its path changed with a restart.
+    pub fn same(&self, other: &Drive) -> bool {
+        (&self.model, &self.serial, self.size) == (&other.model, &other.serial, other.size)
+    }
+
     pub fn label(&self) -> String {
         format!("{} ({}, {})", self.model, crate::util::bytes(self.size), self.bus)
     }

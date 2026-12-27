@@ -19,12 +19,14 @@ Tests a PC for real instead of asking its parts how they feel. Windows 11 first;
 
 If the PC crashes during a test, the next start says which test it died in. A normal restart, such as one by Windows Update, is not counted as a crash.
 
+A run that was stopped, closed or cut short can go on later. Finished checks are kept, the drive read goes on at the spot it had reached, and a check that was only half done starts again. After a crash you can also leave out the check that caused it.
+
 ## Use
 
 1. Download `pc-integrity-checker.exe` from the [releases page](https://github.com/KackaJeTHICC/Pc-integrity-checker/releases), start it and allow administrator rights. Windows warns about an unknown publisher because the file is not signed.
 2. Pick **Quick** for a first look or **Deep** for the real thing. Deep reads every sector of every drive, so let it run overnight.
 3. Close other programs first. The less RAM they use, the more gets tested.
-4. **Save report** puts a web page and a JSON file in your Documents folder. Every run is also kept in `%LOCALAPPDATA%\PC Integrity Checker\reports`.
+4. **Copy report for AI** copies everything as text, with instructions for an AI assistant: every result, what usually fixes it and how to test again. **Save report** puts a web page, a JSON file and that text in your Documents folder. Every run is also kept in `%LOCALAPPDATA%\PC Integrity Checker\reports`.
 
 "No answer" means a check could not tell. It never counts as a pass.
 
@@ -33,6 +35,7 @@ If the PC crashes during a test, the next start says which test it died in. A no
 - No check writes to a drive directly. The free-space test creates files in its own folder and deletes them.
 - Nothing is installed, repaired or changed. The app tells you what to do and leaves it to you.
 - A load test can crash a PC that is already unstable. Save your work first.
+- The report for AI names your parts, drivers, programs with updates or crashes, and device ids. Read it before you share it if that bothers you.
 - Network use: pings to your router and 1.1.1.1, a request to www.msftconnecttest.com (or www.microsoft.com) for the time, Windows Update, winget, and NVIDIA's driver lookup if you have an NVIDIA card. No report is ever sent anywhere. Reports and drive history stay in `%LOCALAPPDATA%\PC Integrity Checker`.
 
 ## What it can't test
@@ -56,7 +59,8 @@ The programs end up in `target/release`. GitHub builds and tests every push on W
 
 - `src/checks`: tests that work on any system
 - `src/platform/win`, `src/platform/linux.rs`: everything specific to one system
-- `src/engine.rs`, `src/journal.rs`: running checks and surviving crashes
+- `src/engine.rs`, `src/journal.rs`, `src/resume.rs`: running checks, surviving crashes and going on later
+- `src/report.rs`, `src/ai.rs`: reports for people and for AI assistants
 - `src/bin`: the window and the command line version
 
 To add a check, implement `engine::Check` and add it to `checks::all` or to the platform's `checks`.

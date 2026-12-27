@@ -5,10 +5,11 @@
 //! every few seconds during it, the engine writes what it is doing to disk. On
 //! the next start the leftover file says which test the PC died in.
 
-use crate::model::{Category, CheckResult, RunReport};
+use crate::checks::storage::DriveProgress;
+use crate::model::{Category, CheckResult, RunReport, Status};
+use crate::resume::{Plan, Unfinished, keep};
 use chrono::{DateTime, Local};
 use serde::{Deserialize, Serialize};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -25,6 +26,11 @@ pub struct Journal {
     pub report: RunReport,
     pub heartbeat: DateTime<Local>,
     pub running: Option<Running>,
+    /// What it takes to go on later. Missing in files from before 0.3.1.
+    #[serde(default)]
+    pub plan: Option<Plan>,
+    #[serde(default)]
+    pub drives: Vec<DriveProgress>,
 }
 
 /// What a leftover journal means.
@@ -47,13 +53,7 @@ impl Journal {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        // Write a sibling then rename, so a crash mid-write keeps the old copy.
-        let tmp = path.with_extension("tmp");
-        let mut file = std::fs::File::create(&tmp)?;
-        file.write_all(&serde_json::to_vec(self)?)?;
-        file.sync_all()?;
-        drop(file);
-        std::fs::rename(&tmp, path)
+        crate::util::replace_file(path, &serde_json::to_vec(self)?)
     }
 
     pub fn load(path: &Path) -> Option<Journal> {
@@ -75,9 +75,24 @@ impl Journal {
         (self.heartbeat - chrono::Duration::minutes(10)).max(self.report.started)
     }
 
+    /// What is needed to go on with this run.
+    fn unfinished(&self, verdict: &Verdict) -> Option<Unfinished> {
+        let plan = self.plan.clone()?;
+        let mut report = self.clone().into_report(verdict);
+        let mut crashed_in = None;
+        if self.running.is_some()
+            && let Some(kept) = report.results.pop().and_then(|r| keep(&r))
+            && kept.status >= Status::Warn
+        {
+            crashed_in = Some(kept.id.clone());
+            report.results.push(kept);
+        }
+        Some(Unfinished { report, plan, drives: self.drives.clone(), crashed_in })
+    }
+
     /// The interrupted run as a report, with the interruption as a result.
     pub fn into_report(self, verdict: &Verdict) -> RunReport {
-        use crate::model::{Finding, Status};
+        use crate::model::Finding;
         let mut report = self.report;
         if let Some(running) = self.running {
             let when = self.heartbeat.format("%Y-%m-%d %H:%M:%S");
@@ -141,11 +156,12 @@ pub enum Leftover {
     Nothing,
     /// Another copy of the app wrote to the journal seconds ago.
     StillRunning,
-    Interrupted(RunReport, Verdict),
+    Interrupted(Box<RunReport>, Verdict),
 }
 
-/// Looks for an interrupted run and clears its journal.
-pub fn leftover(path: &Path) -> Leftover {
+/// Looks for an interrupted run and clears its journal. What it takes to go on
+/// is stored in the folder `unfinished`.
+pub fn leftover(path: &Path, unfinished: &Path) -> Leftover {
     let Some(journal) = Journal::load(path) else { return Leftover::Nothing };
     let boot = crate::platform::boot_time();
     let mut verdict = journal.verdict(boot);
@@ -158,8 +174,11 @@ pub fn leftover(path: &Path) -> Leftover {
     if verdict == Verdict::AppEnded && age < chrono::Duration::seconds(8) && age > chrono::Duration::seconds(-8) {
         return Leftover::StillRunning;
     }
-    clear(path);
-    Leftover::Interrupted(journal.into_report(&verdict), verdict)
+    // On an error the journal stays, so nothing is lost and the next start tries again.
+    if journal.unfinished(&verdict).is_none_or(|u| u.save(unfinished).is_ok()) {
+        clear(path);
+    }
+    Leftover::Interrupted(Box::new(journal.into_report(&verdict)), verdict)
 }
 
 pub fn clear(path: &Path) {
@@ -170,20 +189,12 @@ pub fn clear(path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Status;
     use chrono::Duration;
 
     fn journal() -> Journal {
         let now = Local::now();
         Journal {
-            report: RunReport {
-                app_version: "t".into(),
-                started: now,
-                finished: None,
-                mode: "Deep".into(),
-                cancelled: false,
-                results: vec![],
-            },
+            report: RunReport { started: now, ..RunReport::new("Deep") },
             heartbeat: now,
             running: Some(Running {
                 id: "ram".into(),
@@ -192,6 +203,8 @@ mod tests {
                 message: "pass 2".into(),
                 since: now - Duration::seconds(30),
             }),
+            plan: Some(Plan { opts: crate::model::Options::deep(), skipped: vec![], left: vec!["ram".into(), "b".into()], total: 3 }),
+            drives: vec![],
         }
     }
 
@@ -203,6 +216,17 @@ mod tests {
         let r = j.into_report(&v);
         assert_eq!(r.worst(), Status::Fail);
         assert!(r.results[0].findings[0].detail.contains("pass 2"));
+    }
+
+    #[test]
+    fn a_cut_short_run_can_go_on() {
+        let j = journal();
+        let u = j.unfinished(&Verdict::AppEnded).unwrap();
+        assert!(u.report.results.is_empty() && u.crashed_in.is_none());
+        assert_eq!(u.plan.left, ["ram", "b"]);
+        let u = j.unfinished(&Verdict::PcWentDown).unwrap();
+        assert_eq!(u.crashed_in.as_deref(), Some("ram"));
+        assert_eq!(u.report.worst(), Status::Fail, "the crash stays in the final report");
     }
 
     #[test]

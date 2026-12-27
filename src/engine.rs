@@ -1,14 +1,20 @@
 //! Runs checks one after another on a worker thread.
 
+use crate::checks::storage::DriveProgress;
 use crate::journal::{Journal, Running};
 use crate::model::*;
 use crate::platform;
+use crate::resume::{self, Plan, Unfinished};
 use chrono::Local;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
+
+/// Title of the last finding of a check that was stopped halfway.
+const STOPPED: &str = "Stopped by you before it finished";
+pub const HARDWARE_ERRORS: &str = "The hardware reported errors during this test";
 
 pub trait Check: Send + Sync {
     fn id(&self) -> &'static str;
@@ -59,6 +65,8 @@ pub struct Ctx {
     pub opts: Arc<Options>,
     cancel: Arc<AtomicBool>,
     live: Arc<Mutex<Live>>,
+    /// How far the drive read has come, for going on after an interruption.
+    drives: Arc<Mutex<Vec<DriveProgress>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -71,6 +79,7 @@ impl Ctx {
             opts: Arc::new(opts),
             cancel: Arc::default(),
             live: Arc::default(),
+            drives: Arc::default(),
         }
     }
 
@@ -115,6 +124,20 @@ impl Ctx {
         }
     }
 
+    pub fn drives(&self) -> Vec<DriveProgress> {
+        lock(&self.drives).clone()
+    }
+
+    pub fn set_drives(&self, drives: Vec<DriveProgress>) {
+        *lock(&self.drives) = drives;
+    }
+
+    pub fn set_drive(&self, index: usize, change: impl FnOnce(&mut DriveProgress)) {
+        if let Some(d) = lock(&self.drives).get_mut(index) {
+            change(d);
+        }
+    }
+
     pub fn live(&self) -> Live {
         lock(&self.live).clone()
     }
@@ -132,19 +155,51 @@ impl Ctx {
     }
 }
 
+/// Where a run keeps its files. `None` leaves that file out.
+#[derive(Default)]
+pub struct Places {
+    pub journal: Option<PathBuf>,
+    /// Folder that keeps a copy of every report. The copy is written before the
+    /// crash journal goes away, so no result is ever lost.
+    pub archive: Option<PathBuf>,
+    /// Folder for runs that can go on later.
+    pub unfinished: Option<PathBuf>,
+}
+
+impl Places {
+    pub fn standard() -> Self {
+        Places { journal: Some(crate::journal::path()), archive: Some(crate::report::archive_dir()), unfinished: Some(resume::dir()) }
+    }
+}
+
 pub struct Run {
     pub ctx: Ctx,
     thread: Option<std::thread::JoinHandle<RunReport>>,
 }
 
 impl Run {
-    /// `archive` is the folder that keeps a copy of every report. The copy is
-    /// written before the crash journal goes away, so no result is ever lost.
-    pub fn start(checks: Vec<Arc<dyn Check>>, opts: Options, journal: Option<PathBuf>, archive: Option<PathBuf>) -> Run {
+    pub fn start(checks: Vec<Arc<dyn Check>>, opts: Options, places: Places) -> Run {
+        Self::launch(checks, opts, places, None)
+    }
+
+    /// Goes on with a run that was stopped or cut short.
+    pub fn resume(from: Unfinished, places: Places) -> Run {
+        Self::launch(from.checks(), from.options(&platform::drives()), places, Some(from))
+    }
+
+    fn launch(checks: Vec<Arc<dyn Check>>, opts: Options, places: Places, from: Option<Unfinished>) -> Run {
         let ctx = Ctx::new(opts);
-        lock(&ctx.live).names = checks.iter().map(|c| c.name().to_string()).collect();
+        {
+            let mut live = lock(&ctx.live);
+            if let Some(u) = &from {
+                live.names = vec![String::new(); u.plan.total.saturating_sub(checks.len())];
+                live.index = live.names.len();
+                live.results = u.report.results.clone();
+            }
+            live.names.extend(checks.iter().map(|c| c.name().to_string()));
+        }
         let worker = ctx.clone();
-        let thread = std::thread::spawn(move || run_all(&checks, &worker, journal, archive));
+        let thread = std::thread::spawn(move || run_all(&checks, &worker, places, from));
         Run { ctx, thread: Some(thread) }
     }
 
@@ -158,43 +213,78 @@ impl Run {
     }
 }
 
-fn run_all(checks: &[Arc<dyn Check>], ctx: &Ctx, journal: Option<PathBuf>, archive: Option<PathBuf>) -> RunReport {
+fn run_all(checks: &[Arc<dyn Check>], ctx: &Ctx, places: Places, from: Option<Unfinished>) -> RunReport {
     // A guard on Windows, nothing on systems that need no such call.
     #[allow(clippy::let_unit_value)]
     let _awake = platform::keep_awake();
-    let mut report = RunReport {
-        app_version: env!("CARGO_PKG_VERSION").into(),
-        started: Local::now(),
-        finished: None,
-        mode: ctx.opts.mode.clone(),
-        cancelled: false,
-        results: vec![],
-    };
+    let mut report = RunReport { options: Some((*ctx.opts).clone()), ..RunReport::new(ctx.opts.mode.clone()) };
+    let ids = |list: &[Arc<dyn Check>]| list.iter().map(|c| c.id().to_string()).collect::<Vec<_>>();
+    let mut plan = Plan { opts: (*ctx.opts).clone(), skipped: vec![], left: ids(checks), total: checks.len() };
+    if !plan.opts.skip_drives.is_empty() {
+        plan.skipped = platform::drives().into_iter().filter(|d| plan.opts.skip_drives.contains(&d.path)).collect();
+    }
+    if let Some(u) = from {
+        report = u.report;
+        if let Some(end) = report.finished.take() {
+            report.paused_seconds += (Local::now() - end).num_seconds().max(0) as f64;
+        }
+        report.app_version = env!("CARGO_PKG_VERSION").into();
+        report.resumed += 1;
+        // A left out drive that is not connected now stays left out later.
+        plan.skipped = u.plan.skipped;
+        plan.total = u.plan.total.max(checks.len());
+        ctx.set_drives(u.drives);
+    }
+    let before = plan.total - checks.len();
+    let mut kept = None;
     for (index, check) in checks.iter().enumerate() {
+        plan.left = ids(&checks[index..]);
         if ctx.cancelled() {
             break;
         }
         {
             let mut live = lock(&ctx.live);
-            live.index = index;
+            live.index = before + index;
             live.fraction = 0.0;
             live.message = "Starting".into();
             live.maps.clear();
         }
         ctx.log(check.name());
         let result = {
-            let _beat = journal.as_ref().map(|p| Heartbeat::start(p.clone(), ctx, &report, &**check));
+            let _beat = places.journal.as_ref().map(|p| Heartbeat::start(p.clone(), ctx, &report, &plan, &**check));
             run_one(&**check, ctx)
         };
         lock(&ctx.live).results.push(result.clone());
+        if result.findings.last().is_some_and(|f| f.title == STOPPED) {
+            // Not done, so it stays on the list of what is left.
+            kept = Some(result);
+            break;
+        }
         report.results.push(result);
+        plan.left = ids(&checks[index + 1..]);
+        ctx.set_drives(vec![]);
     }
-    report.cancelled = ctx.cancelled();
+    report.cancelled = !plan.left.is_empty();
     report.finished = Some(Local::now());
-    if let Some(Err(e)) = archive.map(|dir| crate::report::save(&report, &dir)) {
+    if let Some(dir) = &places.unfinished {
+        let drives = lock(&ctx.drives).clone();
+        let worth_it = !report.results.is_empty() || drives.iter().any(|d| d.surface.read > 0);
+        if report.cancelled && worth_it {
+            let mut so_far = report.clone();
+            so_far.results.extend(kept.as_ref().and_then(resume::keep));
+            let stored = Unfinished { report: so_far, plan, drives, crashed_in: None }.save(dir);
+            if let Err(e) = stored {
+                lock(&ctx.live).save_error = Some(e.to_string());
+            }
+        } else {
+            resume::remove(dir, report.started);
+        }
+    }
+    report.results.extend(kept);
+    if let Some(Err(e)) = places.archive.map(|dir| crate::report::save(&report, &dir)) {
         lock(&ctx.live).save_error = Some(e.to_string());
     }
-    if let Some(path) = &journal {
+    if let Some(path) = &places.journal {
         crate::journal::clear(path);
     }
     lock(&ctx.live).done = true;
@@ -224,14 +314,14 @@ pub fn run_one(check: &dyn Check, ctx: &Ctx) -> CheckResult {
         for (what, count) in platform::hardware_errors_since(wall) {
             out.advise(
                 Status::Fail,
-                format!("The hardware reported errors during this test: {what}"),
+                format!("{HARDWARE_ERRORS}: {what}"),
                 format!("{count} new in the system log since the test started."),
                 "Logged hardware errors under load are real, even if every result came out right.",
             );
         }
     }
     if ctx.cancelled() {
-        out.add(Status::Unknown, "Stopped by you before it finished", "");
+        out.add(Status::Unknown, STOPPED, "");
     } else if out.findings.is_empty() {
         out.add(Status::Unknown, "The check returned nothing", "");
     }
@@ -254,7 +344,7 @@ struct Heartbeat {
 }
 
 impl Heartbeat {
-    fn start(path: PathBuf, ctx: &Ctx, report: &RunReport, check: &dyn Check) -> Self {
+    fn start(path: PathBuf, ctx: &Ctx, report: &RunReport, plan: &Plan, check: &dyn Check) -> Self {
         let mut journal = Journal {
             report: report.clone(),
             heartbeat: Local::now(),
@@ -265,6 +355,8 @@ impl Heartbeat {
                 message: "Starting".into(),
                 since: Local::now(),
             }),
+            plan: Some(plan.clone()),
+            drives: ctx.drives(),
         };
         // The first write happens before the check starts, on purpose.
         if let Err(e) = journal.save(&path) {
@@ -284,6 +376,7 @@ impl Heartbeat {
                 if let Some(r) = journal.running.as_mut() {
                     r.message = lock(&ctx.live).message.clone();
                 }
+                journal.drives = ctx.drives();
                 let _ = journal.save(&path);
             }
         });
@@ -337,7 +430,7 @@ mod tests {
             Arc::new(Fake("panic", |_, _| panic!("boom"))),
             Arc::new(Fake("silent", |_, _| Ok(()))),
         ];
-        let mut run = Run::start(checks, Options::quick(), None, None);
+        let mut run = Run::start(checks, Options::quick(), Places::default());
         let report = run.take_report().unwrap();
         let got: Vec<_> = report.results.iter().map(|r| r.status).collect();
         assert_eq!(got, [Status::Pass, Status::Unknown, Status::Unknown, Status::Unknown]);
@@ -355,7 +448,7 @@ mod tests {
             })),
             Arc::new(Fake("never", |_, _| panic!("must not run"))),
         ];
-        let mut run = Run::start(checks, Options::quick(), Some(path.clone()), Some(archive.clone()));
+        let mut run = Run::start(checks, Options::quick(), Places { journal: Some(path.clone()), archive: Some(archive.clone()), unfinished: None });
         let begin = Instant::now();
         while !path.exists() && begin.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(5));
@@ -367,7 +460,46 @@ mod tests {
         assert!(report.cancelled);
         assert_eq!(report.results.len(), 1);
         assert!(!path.exists());
-        assert_eq!(std::fs::read_dir(&archive).unwrap().count(), 2, "one page and one data file");
+        assert_eq!(std::fs::read_dir(&archive).unwrap().count(), 3, "a page, a data file and a text for AI");
         std::fs::remove_dir_all(&archive).unwrap();
+    }
+
+    #[test]
+    fn a_stopped_run_goes_on_with_what_is_left() {
+        let dir = std::env::temp_dir().join(format!("pcic-r-{}", std::process::id()));
+        let places = || Places { unfinished: Some(dir.clone()), ..Places::default() };
+        let first = || -> Arc<dyn Check> {
+            Arc::new(Fake("first", |_, o| {
+                o.add(Status::Warn, "from the first part", "");
+                Ok(())
+            }))
+        };
+        let slow: Arc<dyn Check> = Arc::new(Fake("slow", |c, o| {
+            o.add(Status::Fail, "found before the stop", "");
+            c.sleep(Duration::from_secs(30));
+            Ok(())
+        }));
+        let mut run = Run::start(vec![first(), slow], Options::quick(), places());
+        while run.ctx.live().index == 0 {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        run.ctx.cancel();
+        assert!(run.take_report().unwrap().cancelled);
+        let u = resume::list(&dir).pop().unwrap();
+        assert_eq!((u.plan.left.as_slice(), u.plan.total), (["slow".to_string()].as_slice(), 2));
+
+        let quick: Arc<dyn Check> = Arc::new(Fake("slow", |_, o| {
+            o.add(Status::Pass, "fine this time", "");
+            Ok(())
+        }));
+        let mut run = Run::launch(vec![quick], Options::quick(), places(), Some(u));
+        let r = run.take_report().unwrap();
+        let live = run.ctx.live();
+        assert_eq!((live.index, live.names.len()), (1, 2));
+        assert_eq!(r.results.iter().map(|r| r.status).collect::<Vec<_>>(), [Status::Warn, Status::Fail, Status::Pass]);
+        assert_eq!((r.cancelled, r.resumed), (false, 1));
+        assert!(resume::list(&dir).is_empty(), "a finished run is not offered again");
+        std::fs::remove_dir(&dir).unwrap();
     }
 }

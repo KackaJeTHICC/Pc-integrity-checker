@@ -2,10 +2,11 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui::{self, Align, Button, Color32, CornerRadius, Frame, Key, Layout, Margin, ProgressBar, RichText, Sense, Stroke, Ui, vec2};
-use pcic::engine::{Check, Run, Tile};
+use pcic::engine::{Check, Places, Run, Tile};
 use pcic::model::*;
 use pcic::platform::{self, Drive};
-use pcic::{checks, journal, report, util};
+use pcic::resume::{self, Unfinished};
+use pcic::{ai, checks, journal, report, util};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
@@ -38,6 +39,10 @@ struct App {
     admin: bool,
     run: Option<Run>,
     report: Option<RunReport>,
+    /// Runs that can go on, newest first.
+    unfinished: Vec<Unfinished>,
+    /// The text for AI was just copied.
+    copied: bool,
     notice: Option<String>,
     tool_notice: Option<String>,
     blocked: bool,
@@ -137,6 +142,8 @@ impl App {
             admin: platform::is_admin(),
             run: None,
             report: report::latest(),
+            unfinished: vec![],
+            copied: false,
             notice: None,
             tool_notice: None,
             blocked: false,
@@ -155,7 +162,7 @@ impl App {
     /// Picks up a run that a crash cut short.
     fn look_back(&mut self) {
         self.blocked = false;
-        match journal::leftover(&journal::path()) {
+        match journal::leftover(&journal::path(), &resume::dir()) {
             journal::Leftover::Nothing => {}
             journal::Leftover::StillRunning => self.blocked = true,
             journal::Leftover::Interrupted(r, verdict) => {
@@ -164,15 +171,59 @@ impl App {
                 if verdict != journal::Verdict::AppEnded {
                     self.page = Page::Results;
                 }
-                self.report = Some(r);
+                self.report = Some(*r);
             }
         }
+        self.unfinished = resume::list(&resume::dir());
     }
 
     fn start(&mut self) {
         let list = self.checks.iter().filter(|c| self.chosen.contains(c.id())).cloned().collect();
         self.notice = None;
-        self.run = Some(Run::start(list, self.opts.clone(), Some(journal::path()), Some(report::archive_dir())));
+        self.run = Some(Run::start(list, self.opts.clone(), Places::standard()));
+    }
+
+    fn go_on(&mut self, from: Unfinished) {
+        self.notice = None;
+        self.page = Page::Check;
+        self.run = Some(Run::resume(from, Places::standard()));
+    }
+
+    /// Offers to go on with runs that were closed, stopped or cut short.
+    fn unfinished_runs(&mut self, ui: &mut Ui) {
+        let mut go = None;
+        let mut drop = None;
+        for u in &self.unfinished {
+            card(ui, |ui| {
+                ui.strong(format!("Unfinished {} check from {}", u.plan.opts.mode.to_lowercase(), u.report.started.format("%Y-%m-%d %H:%M")));
+                dim(ui, u.summary());
+                let crashed = u.crashed_in.as_ref().and_then(|id| self.checks.iter().find(|c| c.id() == id));
+                if let Some(c) = crashed {
+                    ui.label(format!("It ended abruptly during \"{}\". Going on runs that check again, so the same may happen.", c.name()));
+                }
+                ui.horizontal(|ui| {
+                    if primary(ui, "Continue", !self.blocked) {
+                        go = Some(u.clone());
+                    }
+                    if let Some(c) = crashed.filter(|_| u.plan.left.len() > 1)
+                        && ui.add_enabled(!self.blocked, Button::new(format!("Continue without \"{}\"", c.name()))).clicked()
+                    {
+                        go = Some(u.clone().without(c.id()));
+                    }
+                    if ui.button("Discard").on_hover_text("The results so far stay in Earlier reports on the Tools page.").clicked() {
+                        drop = Some(u.report.started);
+                    }
+                });
+            });
+            ui.add_space(6.0);
+        }
+        if let Some(started) = drop {
+            resume::remove(&resume::dir(), started);
+            self.unfinished.retain(|u| u.report.started != started);
+        }
+        if let Some(u) = go {
+            self.go_on(u);
+        }
     }
 
     /// A rough guess in seconds, for the start button.
@@ -226,6 +277,7 @@ impl App {
         if let Some(n) = &self.notice {
             warn_box(ui, n);
         }
+        self.unfinished_runs(ui);
         ui.columns(2, |c| {
             for (ui, (preset, text)) in c.iter_mut().zip([
                 (Options::quick(), "A first look. Short load tests and a sample of each drive."),
@@ -383,7 +435,11 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new(report::headline(r)).size(18.0).color(color(ui, r.worst())).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                if ui.button("Save report").clicked() {
+                if ui.button(if self.copied { "Copied, now paste it" } else { "Copy report for AI" }).on_hover_text("Copies everything as text, with instructions. Paste it into an AI assistant so it can fix what was found.").clicked() {
+                    ui.ctx().copy_text(ai::text(r));
+                    self.copied = true;
+                }
+                if ui.button("Save report").on_hover_text("Puts a web page, a data file and the text for AI in your Documents folder.").clicked() {
                     match report::save(r, &platform::documents_dir()) {
                         Ok(p) => platform::open_path(&p),
                         Err(e) => self.notice = Some(format!("Could not save the report: {e}")),
@@ -395,6 +451,17 @@ impl App {
         if let Some(n) = &self.notice {
             warn_box(ui, n);
         }
+        let waiting = self.unfinished.iter().find(|u| u.report.started == r.started).cloned();
+        if let Some(u) = waiting {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                if primary(ui, "Continue", !self.blocked) {
+                    self.go_on(u.clone());
+                }
+                dim(ui, format!("Not finished: {}.", u.summary()));
+            });
+        }
+        let Some(r) = &self.report else { return };
         ui.add_space(8.0);
         for category in Category::ALL {
             let mut list: Vec<_> = r.results.iter().filter(|c| c.category == category).collect();
@@ -497,7 +564,7 @@ fn warn_box(ui: &mut Ui, text: &str) {
 
 fn result(ui: &mut Ui, r: &CheckResult, open: bool) {
     card(ui, |ui| {
-        let id = ui.make_persistent_id((&r.id, &r.name, open));
+        let id = ui.make_persistent_id((&r.id, &r.name, r.seconds.to_bits(), open));
         let state = egui::collapsing_header::CollapsingState::load_with_default_open(ui.ctx(), id, open);
         state
             .show_header(ui, |ui| {
@@ -663,6 +730,8 @@ impl eframe::App for App {
                 }
             }
             self.page = Page::Results;
+            self.copied = false;
+            self.unfinished = resume::list(&resume::dir());
             if self.closing {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
