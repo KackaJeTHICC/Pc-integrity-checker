@@ -639,6 +639,10 @@ pub fn load(dir: &Path, back: i64) -> History {
         // A freeze is saved when it begins and again after it ends.
         let near = |i: &Incident| (time - i.start).num_seconds() <= i.seconds.unwrap_or(0.0) as i64 + 30 && time >= i.start - chrono::Duration::seconds(2);
         for i in h.incidents.iter_mut().filter(|i| near(i)) {
+            // A later recording holds the earlier one too, unless much time passed.
+            if i.seconds.unwrap_or(0.0) < 30.0 {
+                i.frames.clear();
+            }
             i.frames.extend(lines.iter().cloned());
         }
     }

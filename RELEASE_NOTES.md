@@ -1,30 +1,19 @@
 For Windows 11 (64-bit). **Download `pc-integrity-checker.exe`, start it and allow administrator rights.** Windows warns about an unknown publisher because the file is not signed. `pcic-cli.exe` is the command line version.
 
-## New: Monitor
+## New: the monitor records the graphics system
 
-For faults that come at random and leave no trace, such as a frozen picture. Turn it on on the new **Monitor** page. It then runs in the background from every sign-in on and takes a reading each second.
+Turn on the monitor on the **Monitor** page, if you have not yet. If it already runs, starting this version updates it.
 
-It records an incident when
+Windows now keeps the last minute or so of its graphics system in memory for the monitor: every picture that dwm.exe (it draws the desktop) and the programs hand over, and every signal of the graphics driver and the screens. When the picture freezes, when you press **Ctrl+Alt+F9** or when a shutdown is asked for, such as with the power button, it goes into a file. A second one follows after the picture is back.
 
-- Windows stops drawing the desktop,
-- a shutdown is asked for but the PC keeps running, which is what the power button does during some freezes,
-- the whole PC stands still or goes down,
-- you press **Ctrl+Alt+F9**. You hear a sound, even if the picture is frozen.
+The incident then says in plain lines who stopped and when: dwm.exe, one program, the driver, or one screen. If dwm.exe hung inside one step, it names the step. **Copy for AI** includes it. The files (`.etl`) open in Microsoft's Windows Performance Analyzer. The last 6 are kept.
 
-Each incident keeps the 90 seconds before it, what the desktop was waiting for, and which programs were gone once it was over. After a few incidents the page names programs that stand out. **Copy for AI** copies everything as text.
+It listens to Windows and touches no other program. It uses 48 MB of RAM while the monitor is on.
 
-It records program names, not what you type or see, and keeps it on your PC for 30 days. It does not touch games. While a known anti-cheat program runs, it also skips the question what the desktop waits for. Turning it off removes it completely, except for the records.
+## Also
 
-## What happened first
-
-The power button does several things at once: it opens the secure screen and closes programs. The monitor notes the order, to a fraction of a second, in which that happened and when the picture came back.
-
-## Experiment: close programs during a freeze
-
-Off unless you tick it. If the desktop stays frozen for 8 seconds, the monitor closes the programs on a list one by one, 4 seconds apart, until the picture is back. That can point to a program, but it proves nothing: closing one may only push Windows into recovering. It never closes the program in front or Windows itself. Closed programs lose what was not saved.
-
-The monitor notices a freeze by itself only if Windows stops drawing the desktop. If the picture gets lost later, in the graphics driver or card, it can't see that, so press Ctrl+Alt+F9. The power button gets recorded either way. A recording of what the graphics driver does is planned next.
+- The waiting state of the desktop is asked again for every incident that is more than 4 seconds apart.
 
 ## Not proven yet
 
-The automatic tests run on a virtual machine. There the desktop is stopped on purpose, and the monitor has to notice and record it. That tests the monitor, not your freeze. A real one can't be produced there, so your first freeze is the first real test.
+The tests stop the desktop of a virtual machine on purpose and check that the recording is there. A virtual machine has no AMD or NVIDIA driver, so what the recording shows on real cards is only known after the first one from a real PC.
