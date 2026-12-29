@@ -7,7 +7,7 @@
 //! desktop and the shell are asked more, and not while anti-cheat software runs.
 
 use super::super::sensors::CardReader;
-use super::{env_dir, memory, pnp, query, system_tool};
+use super::{env_dir, memory, pnp, query, system_tool, trace};
 use crate::monitor::{Card, HOTKEY, Note, Reading, SECURE, Signal, Snapshot, comings_and_goings};
 use crate::util::bytes;
 use chrono::Local;
@@ -270,6 +270,11 @@ fn draw_thread(shared: &Shared) {
     }
 }
 
+/// Every program number seen so far, also of programs that ended.
+static NAMES: Mutex<BTreeMap<u32, String>> = Mutex::new(BTreeMap::new());
+/// One recording gets written at a time.
+static SAVING: Mutex<()> = Mutex::new(());
+
 fn numbers() -> Vec<u32> {
     use windows::Win32::System::ProcessStatus::EnumProcesses;
     let mut list = vec![0u32; 8192];
@@ -287,6 +292,7 @@ fn program_thread(_: &Shared) {
     let mut seen = numbers();
     let mut open = open_now();
     let mut secure = secure_desktop();
+    lock(&NAMES).extend(programs().into_iter().map(|p| (p.pid, p.name)));
     loop {
         std::thread::sleep(Duration::from_millis(200));
         let is = secure_desktop();
@@ -299,7 +305,9 @@ fn program_thread(_: &Shared) {
             continue;
         }
         let time = Local::now();
-        let names = open_now();
+        let list = programs();
+        let names = list.iter().map(|p| p.name.clone()).filter(|n| !n.is_empty()).collect();
+        lock(&NAMES).extend(list.into_iter().map(|p| (p.pid, p.name)));
         for text in comings_and_goings(&open, &names) {
             send(Signal::Note(Note { time, text }));
         }
@@ -437,6 +445,13 @@ impl Watch {
             let s = shared.clone();
             std::thread::spawn(move || body(&s));
         }
+        std::thread::spawn(|| {
+            let text = match trace::start() {
+                Ok(()) => "The graphics system is being recorded".into(),
+                Err(e) => format!("The graphics system can't be recorded: {e}"),
+            };
+            send(Signal::Note(Note::new(text)));
+        });
         let s = shared.clone();
         std::thread::spawn(move || log_thread(&s, &tx));
         Some(Watch { shared, signals, names: HashMap::new(), usage: Mutex::new((Instant::now(), HashMap::new())), looked: Instant::now(), waited: Mutex::default() })
@@ -444,6 +459,19 @@ impl Watch {
 
     pub fn signals(&mut self) -> Vec<Signal> {
         self.signals.try_iter().collect()
+    }
+
+    /// Writes the last minutes of the graphics system to a file. The answer comes
+    /// as a signal.
+    pub fn save_frames(&self, dir: &Path) {
+        let dir = dir.to_path_buf();
+        std::thread::spawn(move || {
+            let _one = lock(&SAVING);
+            let time = Local::now();
+            let names = lock(&NAMES).iter().map(|(p, n)| (*p, n.clone())).collect();
+            let lines = trace::save(&dir, &names).unwrap_or_else(|e| vec![format!("The graphics system was not recorded: {e:#}")]);
+            send(Signal::Frames { time, lines });
+        });
     }
 
     fn name(&mut self, pid: u32) -> String {
@@ -514,11 +542,17 @@ impl Watch {
     }
 }
 
+impl Drop for Watch {
+    fn drop(&mut self) {
+        trace::stop();
+    }
+}
+
 impl Watch {
     /// Asking can take seconds, so incidents close together share an answer.
     fn waits(&self, list: Vec<Program>) -> Vec<String> {
         let mut last = lock(&self.waited);
-        if last.as_ref().is_none_or(|l| l.0.elapsed() > Duration::from_secs(15)) {
+        if last.as_ref().is_none_or(|l| l.0.elapsed() > Duration::from_secs(4)) {
             let found = waits(list);
             *last = Some((Instant::now(), found));
         }
@@ -802,6 +836,7 @@ pub fn monitor_install() -> anyhow::Result<()> {
 /// Stops the monitor and removes it. What it recorded stays.
 pub fn monitor_remove() -> anyhow::Result<()> {
     let _ = tasks(&["/End", "/TN", TASK]);
+    trace::stop();
     tasks(&["/Delete", "/F", "/TN", TASK])?;
     let file = program()?;
     if file.exists() {
