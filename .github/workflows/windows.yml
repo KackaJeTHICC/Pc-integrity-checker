@@ -41,6 +41,7 @@ jobs:
             target
           key: ${{ steps.cache.outputs.cache-primary-key }}
       - run: cargo test --release --locked
+      - run: cargo test --release --locked --lib this_windows_knows_the_events -- --nocapture
       - name: Open the window
         if: success() || failure()
         shell: pwsh
@@ -124,8 +125,11 @@ jobs:
           $log | Where-Object incident | ForEach-Object { $i = $_.incident; "$($i.start) $($i.kind): $($i.detail)"; "  waits: $($i.snapshot.waits -join ' | ')"; "  busiest: $($i.snapshot.busiest -join ', ')"; "  closed: $($i.closed -join ', ')"; "  readings before: $($i.before.Count)" }
           $log | Where-Object end | ForEach-Object { "End after $($_.end.seconds) s, closed: $($_.end.closed -join ', ')" }
           $log | Where-Object note | ForEach-Object { "$($_.note.time) $($_.note.text)" } | Select-Object -Last 20
+          $log | Where-Object frames | ForEach-Object { "--- Saved $($_.frames.time)"; $_.frames.lines }
+          Get-ChildItem $dir | Format-Table Name, Length
           $kinds = @($log | Where-Object incident | ForEach-Object { $_.incident.kind })
           if ($kinds -notcontains "frozen" -or $kinds -notcontains "failedshutdown") { "Something was missed: $kinds"; exit 1 }
+          if (-not ($log | Where-Object { $_.frames.lines -match 'Recording of the graphics system' })) { "No recording of the graphics system"; exit 1 }
           foreach ($want in "came back after closing notepad", "Just before: .*notepad") {
             if (-not ($log | Where-Object { $_.note.text -match $want })) { "No note says: $want"; exit 1 }
           }

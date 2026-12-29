@@ -5,6 +5,7 @@ mod disk;
 mod net;
 mod pnp;
 mod query;
+mod trace;
 mod usb;
 mod watch;
 

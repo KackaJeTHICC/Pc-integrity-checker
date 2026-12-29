@@ -57,6 +57,7 @@ impl Watch {
     pub fn read(&mut self) -> crate::monitor::Reading {
         unreachable!("never started")
     }
+    pub fn save_frames(&self, _dir: &Path) {}
     pub fn snapshot(&self, _full: bool) -> crate::monitor::Snapshot {
         Default::default()
     }

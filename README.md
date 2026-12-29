@@ -32,6 +32,8 @@ Some faults show up at random and leave no trace, such as a frozen picture. The 
 
 Each incident holds the 90 seconds before it, what the desktop was waiting for, and which programs were gone afterwards. It also notes in which order the secure screen opened, programs ended and the picture came back. After a few incidents the page names programs that stand out.
 
+Windows also keeps the last minute or so of its graphics system in memory for the monitor: every picture that dwm.exe or a program hands over, and every signal of the driver and the screens. An incident writes it to a file, and the page says who stopped when. The file opens in Microsoft's Windows Performance Analyzer or GPUView.
+
 As an experiment that is off at first, the monitor can close the programs on a list one by one during a freeze until the picture is back. That gives a lead, not proof, and closed programs lose what was not saved. **Copy for AI** copies all of it as text.
 
 ## Use
@@ -74,6 +76,7 @@ The programs end up in `target/release`. GitHub builds and tests every push on W
 - `src/checks`: tests that work on any system
 - `src/platform/win`, `src/platform/linux.rs`: everything specific to one system
 - `src/engine.rs`, `src/journal.rs`, `src/resume.rs`: running checks, surviving crashes and going on later
+- `src/frames.rs`, `src/platform/win/trace.rs`: recording of the graphics system
 - `src/monitor.rs`, `src/platform/win/watch.rs`: background monitoring
 - `src/report.rs`, `src/ai.rs`: reports for people and for AI assistants
 - `src/bin`: the window and the command line version

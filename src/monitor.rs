@@ -89,6 +89,8 @@ pub enum Signal {
     ShutdownAsked,
     /// The desktop draws again after a freeze, since this moment.
     Back(DateTime<Local>),
+    /// What a recording of the graphics system shows, saved at that moment.
+    Frames { time: DateTime<Local>, lines: Vec<String> },
     /// Windows really ends the session.
     SessionEnds,
     Sleep,
@@ -128,6 +130,9 @@ pub struct Incident {
     /// How the picture came back, in words. Put together when reading.
     #[serde(skip)]
     pub end: Vec<String>,
+    /// Recordings of the graphics system. Put together when reading.
+    #[serde(skip)]
+    pub frames: Vec<String>,
     pub snapshot: Snapshot,
     /// Notes from the minutes before.
     pub notes: Vec<Note>,
@@ -141,6 +146,7 @@ pub enum Line {
     Reading(Box<Reading>),
     Note(Note),
     Programs { time: DateTime<Local>, list: Vec<String> },
+    Frames { time: DateTime<Local>, lines: Vec<String> },
     Incident(Box<Incident>),
     /// The incident that began at `start` is over.
     End { start: DateTime<Local>, seconds: f64, closed: Vec<String> },
@@ -278,7 +284,7 @@ pub struct Judge {
 
 impl Judge {
     fn incident(&self, start: DateTime<Local>, kind: Kind, detail: String, snapshot: Snapshot) -> Incident {
-        Incident { start, kind, detail, seconds: None, closed: vec![], end: vec![], snapshot, notes: self.notes.iter().cloned().collect(), before: self.recent.iter().cloned().collect() }
+        Incident { start, kind, detail, seconds: None, closed: vec![], end: vec![], frames: vec![], snapshot, notes: self.notes.iter().cloned().collect(), before: self.recent.iter().cloned().collect() }
     }
 
     fn note(&mut self, n: Note, out: &mut Vec<Line>) {
@@ -307,6 +313,7 @@ impl Judge {
                 Signal::Marked => marked = true,
                 Signal::ShutdownAsked => asked = true,
                 Signal::Back(t) => self.back = Some(t),
+                Signal::Frames { time, lines } => out.push(Line::Frames { time, lines }),
                 Signal::SessionEnds => {
                     // Without a question first, this is the question.
                     asked = true;
@@ -441,7 +448,7 @@ fn look_back(last: &State, session: &str, boot: Option<DateTime<Local>>, planned
     match (restarted, &last.shutdown) {
         (Some(boot), None) if !last.ended && planned(last.heartbeat - chrono::Duration::minutes(2), boot).is_none() => {
             let detail = "The PC went down without shutting down: a crash, a power cut or a long press on the power button".into();
-            Some(Incident { start: last.heartbeat, kind: Kind::WentDown, detail, seconds: None, closed: vec![], end: vec![], snapshot: Snapshot::default(), notes: vec![], before: vec![] })
+            Some(Incident { start: last.heartbeat, kind: Kind::WentDown, detail, seconds: None, closed: vec![], end: vec![], frames: vec![], snapshot: Snapshot::default(), notes: vec![], before: vec![] })
         }
         (None, Some(i)) if last.session == session => Some((**i).clone()),
         _ => None,
@@ -520,6 +527,8 @@ pub fn run(dir: &Path, limit: Option<Duration>) -> anyhow::Result<()> {
     let mut beat = Instant::now() - Duration::from_secs(60);
     let mut trying = Trying::default();
     let mut said = vec![];
+    let mut saves: Vec<Instant> = vec![];
+    let mut asked = false;
     loop {
         let mut signals = std::mem::take(&mut said);
         signals.extend(watch.signals());
@@ -528,6 +537,23 @@ pub fn run(dir: &Path, limit: Option<Duration>) -> anyhow::Result<()> {
         let lines = judge.step(reading.clone(), signals, &|full| watch.snapshot(full));
         // A full drive must not end the watch.
         let _ = log.write(&lines);
+        // Once at once, and once more with the way back in it.
+        let new = !asked && judge.shutdown_asked().is_some();
+        asked = judge.shutdown_asked().is_some();
+        for l in &lines {
+            match l {
+                Line::Incident(i) if matches!(i.kind, Kind::Frozen | Kind::Marked) => saves.push(Instant::now()),
+                Line::End { .. } => saves.push(Instant::now() + Duration::from_secs(3)),
+                _ => {}
+            }
+        }
+        if new {
+            saves.extend([Instant::now(), Instant::now() + Duration::from_secs(15)]);
+        }
+        if saves.iter().any(|s| *s <= Instant::now()) {
+            saves.retain(|s| *s > Instant::now());
+            watch.save_frames(dir);
+        }
         let trial = if reading.draw_age.is_some_and(|a| a >= FROZEN) { Trial::load(dir) } else { Trial::default() };
         // After the records are safe.
         let (close, text) = trying.next(&trial, &reading, judge.shutdown_asked().is_some(), &|| watch.snapshot(false).programs);
@@ -587,6 +613,7 @@ pub struct History {
 
 pub fn load(dir: &Path, back: i64) -> History {
     let mut h = History::default();
+    let mut frames = vec![];
     for l in read(dir, FILES[0], Local::now().date_naive() - chrono::Duration::days(back)) {
         match l {
             Line::Reading(_) => {}
@@ -598,6 +625,7 @@ pub fn load(dir: &Path, back: i64) -> History {
                 }
                 h.notes.push(n);
             }
+            Line::Frames { time, lines } => frames.push((time, lines)),
             Line::Programs { list, .. } => h.lists.push(list),
             Line::Incident(i) => h.incidents.push(*i),
             Line::End { start, seconds, closed } => {
@@ -605,6 +633,13 @@ pub fn load(dir: &Path, back: i64) -> History {
                     (i.seconds, i.closed) = (Some(seconds), closed);
                 }
             }
+        }
+    }
+    for (time, lines) in frames {
+        // A freeze is saved when it begins and again after it ends.
+        let near = |i: &Incident| (time - i.start).num_seconds() <= i.seconds.unwrap_or(0.0) as i64 + 30 && time >= i.start - chrono::Duration::seconds(2);
+        for i in h.incidents.iter_mut().filter(|i| near(i)) {
+            i.frames.extend(lines.iter().cloned());
         }
     }
     h.incidents.sort_by_key(|i| std::cmp::Reverse(i.start));
@@ -634,6 +669,7 @@ impl Incident {
             out.push(format!("Closed by the time it was over: {}.", self.closed.join(", ")));
         }
         out.extend(self.snapshot.waits.iter().cloned());
+        out.extend(self.frames.iter().map(|f| format!("{f}.")));
         if let Some(r) = self.before.last() {
             if let Some(a) = r.card_age.filter(|a| *a > 15.0) {
                 out.push(format!("The graphics driver had not answered for {} either.", duration(a)));
@@ -908,7 +944,7 @@ mod tests {
         let now = Local::now();
         for n in 0..3 {
             let start = now + chrono::Duration::seconds(n);
-            let i = Incident { start, kind: Kind::Frozen, detail: "x".into(), seconds: None, closed: vec![], end: vec![], snapshot: Snapshot { programs: vec!["a.exe".into(), "bad.exe".into()], ..Default::default() }, notes: vec![], before: vec![reading(0)] };
+            let i = Incident { start, kind: Kind::Frozen, detail: "x".into(), seconds: None, closed: vec![], end: vec![], frames: vec![], snapshot: Snapshot { programs: vec!["a.exe".into(), "bad.exe".into()], ..Default::default() }, notes: vec![], before: vec![reading(0)] };
             log.write(&[Line::Incident(Box::new(i)), Line::End { start, seconds: 7.0, closed: vec!["wall.exe".into()] }]).unwrap();
         }
         let path = days(&dir, FILES[0])[0].1.clone();
