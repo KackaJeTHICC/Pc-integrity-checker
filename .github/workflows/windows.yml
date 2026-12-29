@@ -98,20 +98,27 @@ jobs:
           }
           '@
           [Diagnostics.Process]::EnterDebugMode()
-          $m = Start-Process ./target/release/pc-integrity-checker.exe "--monitor 85" -PassThru
-          $n = Start-Process notepad -PassThru
+          $dir = New-Item -ItemType Directory -Force "$env:LOCALAPPDATA/PC Integrity Checker/monitor"
+          '{"on": true, "steps": ["charmap.exe", "notepad.exe"]}' | Set-Content "$dir/trial.json"
+          Start-Process charmap; Start-Process notepad
+          $m = Start-Process ./target/release/pc-integrity-checker.exe "--monitor 105" -PassThru
+          # Something else in front, because the program in front is never closed.
+          Start-Process winver
           Start-Sleep 10
           $dwm = Get-Process dwm | Where-Object SessionId -eq (Get-Process -Id $PID).SessionId
           $h = [Desk]::OpenProcess(0x800, $false, $dwm.Id)
           "Handle to dwm: $h"
           "Suspended: $([Desk]::NtSuspendProcess($h))"
-          Start-Sleep 9
+          # Notepad plays the program that holds the picture up. The monitor has to
+          # find that out by closing Character Map first and Notepad second.
+          $end = (Get-Date).AddSeconds(35)
+          while ((Get-Process notepad -ErrorAction SilentlyContinue) -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds 100 }
+          Start-Sleep -Milliseconds 500
           "Resumed: $([Desk]::NtResumeProcess($h))"
           Start-Sleep 5
-          "Shutdown question answered: $([Desk]::SendMessage([Desk]::FindWindow('pcic-monitor', $null), 0x11, 0, 0))"
+          $w = [Desk]::FindWindow('pcic-monitor', 'PC Integrity Checker monitor')
+          "Window $w, shutdown question answered: $([Desk]::SendMessage($w, 0x11, 0, 0))"
           Start-Sleep 2
-          Stop-Process $n.Id -ErrorAction SilentlyContinue
-          Get-Process Notepad -ErrorAction SilentlyContinue | Stop-Process
           $m.WaitForExit()
           $log = Get-Content "$env:LOCALAPPDATA/PC Integrity Checker/monitor/events-*.jsonl" | ForEach-Object { ($_ | ConvertFrom-Json) }
           $log | Where-Object incident | ForEach-Object { $i = $_.incident; "$($i.start) $($i.kind): $($i.detail)"; "  waits: $($i.snapshot.waits -join ' | ')"; "  busiest: $($i.snapshot.busiest -join ', ')"; "  closed: $($i.closed -join ', ')"; "  readings before: $($i.before.Count)" }
@@ -119,6 +126,9 @@ jobs:
           $log | Where-Object note | ForEach-Object { "$($_.note.time) $($_.note.text)" } | Select-Object -Last 20
           $kinds = @($log | Where-Object incident | ForEach-Object { $_.incident.kind })
           if ($kinds -notcontains "frozen" -or $kinds -notcontains "failedshutdown") { "Something was missed: $kinds"; exit 1 }
+          foreach ($want in "came back after closing notepad", "Ended just before.*notepad") {
+            if (-not ($log | Where-Object { $_.note.text -match $want })) { "No note says: $want"; exit 1 }
+          }
           exit 0
       - name: Kill a run and go on with it
         if: success() || failure()
