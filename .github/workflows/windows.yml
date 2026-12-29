@@ -126,7 +126,7 @@ jobs:
           $log | Where-Object note | ForEach-Object { "$($_.note.time) $($_.note.text)" } | Select-Object -Last 20
           $kinds = @($log | Where-Object incident | ForEach-Object { $_.incident.kind })
           if ($kinds -notcontains "frozen" -or $kinds -notcontains "failedshutdown") { "Something was missed: $kinds"; exit 1 }
-          foreach ($want in "came back after closing notepad", "Ended just before.*notepad") {
+          foreach ($want in "came back after closing notepad", "Just before: .*notepad") {
             if (-not ($log | Where-Object { $_.note.text -match $want })) { "No note says: $want"; exit 1 }
           }
           exit 0

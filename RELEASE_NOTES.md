@@ -15,12 +15,16 @@ Each incident keeps the 90 seconds before it, what the desktop was waiting for, 
 
 It records program names, not what you type or see, and keeps it on your PC for 30 days. It does not touch games. While a known anti-cheat program runs, it also skips the question what the desktop waits for. Turning it off removes it completely, except for the records.
 
-## New: it finds the culprit during a freeze
+## What happened first
 
-Tick **Find the culprit during a freeze** on the Monitor page. If the desktop stays frozen for 8 seconds, the monitor closes background programs one by one, 4 seconds apart, until the picture is back, and names the one that did it. Give it about a minute before you press the power button. You can change the list. It never closes the program in front or Windows itself. Closed programs lose what was not saved, so this is off until you tick it.
+The power button does several things at once: it opens the secure screen and closes programs. The monitor notes the order, to a fraction of a second, in which that happened and when the picture came back.
 
-This works only if Windows itself stops drawing. If the picture gets lost later, in the graphics driver or card, the monitor can't see that by itself, so press Ctrl+Alt+F9.
+## Experiment: close programs during a freeze
+
+Off unless you tick it. If the desktop stays frozen for 8 seconds, the monitor closes the programs on a list one by one, 4 seconds apart, until the picture is back. That can point to a program, but it proves nothing: closing one may only push Windows into recovering. It never closes the program in front or Windows itself. Closed programs lose what was not saved.
+
+The monitor notices a freeze by itself only if Windows stops drawing the desktop. If the picture gets lost later, in the graphics driver or card, it can't see that, so press Ctrl+Alt+F9. The power button gets recorded either way. A recording of what the graphics driver does is planned next.
 
 ## Not proven yet
 
-The automatic tests run on a virtual machine. There the desktop is stopped on purpose, and the monitor has to notice and name the program that was made the culprit. A real freeze like yours can't be produced there, so your first freeze is the first real test.
+The automatic tests run on a virtual machine. There the desktop is stopped on purpose, and the monitor has to notice and record it. That tests the monitor, not your freeze. A real one can't be produced there, so your first freeze is the first real test.

@@ -30,9 +30,9 @@ Some faults show up at random and leave no trace, such as a frozen picture. The 
 - the whole PC stands still or goes down,
 - you press Ctrl+Alt+F9.
 
-Each incident holds the 90 seconds before it, what the desktop was waiting for, and which programs were gone afterwards. It also notes which program ended right before the picture came back. After a few incidents the page names programs that stand out.
+Each incident holds the 90 seconds before it, what the desktop was waiting for, and which programs were gone afterwards. It also notes in which order the secure screen opened, programs ended and the picture came back. After a few incidents the page names programs that stand out.
 
-If you allow it, the monitor looks for the culprit during the freeze: it closes the programs on a list one by one until the picture is back. This is off at first, because closed programs lose what was not saved. **Copy for AI** copies all of it as text.
+As an experiment that is off at first, the monitor can close the programs on a list one by one during a freeze until the picture is back. That gives a lead, not proof, and closed programs lose what was not saved. **Copy for AI** copies all of it as text.
 
 ## Use
 
