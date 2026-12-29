@@ -8,7 +8,7 @@
 
 use super::super::sensors::CardReader;
 use super::{env_dir, memory, pnp, query, system_tool};
-use crate::monitor::{Card, HOTKEY, Note, Reading, Signal, Snapshot, comings_and_goings};
+use crate::monitor::{Card, HOTKEY, Note, Reading, SECURE, Signal, Snapshot, comings_and_goings};
 use crate::util::bytes;
 use chrono::Local;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -286,8 +286,14 @@ fn numbers() -> Vec<u32> {
 fn program_thread(_: &Shared) {
     let mut seen = numbers();
     let mut open = open_now();
+    let mut secure = secure_desktop();
     loop {
         std::thread::sleep(Duration::from_millis(200));
+        let is = secure_desktop();
+        if is != secure {
+            secure = is;
+            send(Signal::Note(Note::new(format!("{SECURE}{}", if is { "opened (lock, sign-in, Ctrl+Alt+Del or shutdown)" } else { "closed" }))));
+        }
         let now = numbers();
         if now.is_empty() || now == seen {
             continue;

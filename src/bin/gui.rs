@@ -574,8 +574,8 @@ impl App {
                 let text = t.steps.join("\n");
                 (t, text)
             });
-            let mut changed = ui.checkbox(&mut trial.on, RichText::new("Find the culprit during a freeze").strong()).changed();
-            ui.label("If the desktop stays frozen for 8 seconds, the monitor closes the programs below one by one, 4 seconds apart, until the picture is back. Then it knows which one it was. Give it about a minute before you press the power button.");
+            let mut changed = ui.checkbox(&mut trial.on, RichText::new("Experiment: close programs during a freeze").strong()).changed();
+            ui.label("If the desktop stays frozen for 8 seconds, the monitor closes the programs below one by one, 4 seconds apart, until the picture is back. That can point to a program, but it proves nothing: closing one may only push Windows into recovering. The recording works without this.");
             dim(ui, "Closed programs lose what was not saved. The program in front and Windows itself are never closed.");
             ui.collapsing("Programs it may close, in this order", |ui| {
                 changed |= ui.add(egui::TextEdit::multiline(text).desired_width(f32::INFINITY)).changed();
