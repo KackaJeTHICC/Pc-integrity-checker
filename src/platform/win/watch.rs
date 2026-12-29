@@ -8,7 +8,7 @@
 
 use super::super::sensors::CardReader;
 use super::{env_dir, memory, pnp, query, system_tool};
-use crate::monitor::{Card, HOTKEY, Note, Reading, Signal, Snapshot};
+use crate::monitor::{Card, HOTKEY, Note, Reading, Signal, Snapshot, comings_and_goings};
 use crate::util::bytes;
 use chrono::Local;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -82,6 +82,31 @@ fn programs() -> Vec<Program> {
         }
     }
     list
+}
+
+fn open_now() -> BTreeSet<String> {
+    programs().into_iter().map(|p| p.name).filter(|n| !n.is_empty()).collect()
+}
+
+/// Closes every program of that name in this session. True if one was closed.
+pub fn end_program(name: &str) -> bool {
+    use windows::Win32::System::RemoteDesktop::ProcessIdToSessionId;
+    use windows::Win32::System::Threading::{GetCurrentProcessId, OpenProcess, PROCESS_TERMINATE, TerminateProcess};
+    let session = |pid| {
+        let mut s = u32::MAX;
+        unsafe { ProcessIdToSessionId(pid, &mut s) }.ok().map(|_| s)
+    };
+    let mine = session(unsafe { GetCurrentProcessId() });
+    let mut closed = false;
+    for p in programs().iter().filter(|p| p.pid != 0 && p.name.eq_ignore_ascii_case(name) && session(p.pid) == mine) {
+        unsafe {
+            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, p.pid) {
+                closed |= TerminateProcess(h, 1).is_ok();
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+    closed
 }
 
 fn name_of(list: &[Program], pid: u32) -> String {
@@ -238,7 +263,41 @@ fn draw_thread(shared: &Shared) {
             d.last = ok.then(Instant::now);
             d.ms = begin.elapsed().as_secs_f64() * 1000.0;
         }
+        if ok && begin.elapsed() >= Duration::from_secs(3) {
+            send(Signal::Back(Local::now()));
+        }
         std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+fn numbers() -> Vec<u32> {
+    use windows::Win32::System::ProcessStatus::EnumProcesses;
+    let mut list = vec![0u32; 8192];
+    let mut len = 0;
+    let ok = unsafe { EnumProcesses(list.as_mut_ptr(), size_of_val(&list[..]) as u32, &mut len) }.is_ok();
+    list.truncate(if ok { len as usize / 4 } else { 0 });
+    list.sort_unstable();
+    list
+}
+
+/// Notes which programs start and end, to a fraction of a second. If the
+/// picture comes back right after one ended, that one is the suspect. Only the
+/// program numbers are asked each time, which costs next to nothing.
+fn program_thread(_: &Shared) {
+    let mut seen = numbers();
+    let mut open = open_now();
+    loop {
+        std::thread::sleep(Duration::from_millis(200));
+        let now = numbers();
+        if now.is_empty() || now == seen {
+            continue;
+        }
+        let time = Local::now();
+        let names = open_now();
+        for text in comings_and_goings(&open, &names) {
+            send(Signal::Note(Note { time, text }));
+        }
+        (seen, open) = (now, names);
     }
 }
 
@@ -368,7 +427,7 @@ impl Watch {
         // Ask to be closed after everything else, to see a shutdown to its end.
         let _ = unsafe { SetProcessShutdownParameters(0x100, 0) };
         std::thread::spawn(window_thread);
-        for body in [draw_thread as fn(&Shared), load_thread, card_thread] {
+        for body in [draw_thread as fn(&Shared), program_thread, load_thread, card_thread] {
             let s = shared.clone();
             std::thread::spawn(move || body(&s));
         }

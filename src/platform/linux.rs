@@ -62,6 +62,10 @@ impl Watch {
     }
 }
 
+pub fn end_program(_name: &str) -> bool {
+    false
+}
+
 pub fn session_id() -> String {
     String::new()
 }

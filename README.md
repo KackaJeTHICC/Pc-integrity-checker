@@ -23,14 +23,16 @@ A run that was stopped, closed or cut short can go on later. Finished checks are
 
 ## Monitor
 
-Some faults show up at random and leave no trace, such as a frozen picture. The **Monitor** page turns on a background program that starts with every sign-in and takes a reading each second: whether Windows still draws the desktop, programs that hang, CPU, RAM, drives, graphics card, Windows errors, devices, screens and sleep. It writes an incident when
+Some faults show up at random and leave no trace, such as a frozen picture. The **Monitor** page turns on a background program that starts with every sign-in and takes a reading each second: whether Windows still draws the desktop, programs that hang, start or end, CPU, RAM, drives, graphics card, Windows errors, devices, screens and sleep. It writes an incident when
 
 - the desktop stops being drawn,
 - a shutdown is asked for but the PC keeps running, which is what the power button does during some freezes,
 - the whole PC stands still or goes down,
 - you press Ctrl+Alt+F9.
 
-Each incident holds the 90 seconds before it, what the desktop was waiting for, and which programs were gone afterwards. After a few of them the page names programs that stand out. **Copy for AI** copies all of it as text.
+Each incident holds the 90 seconds before it, what the desktop was waiting for, and which programs were gone afterwards. It also notes which program ended right before the picture came back. After a few incidents the page names programs that stand out.
+
+If you allow it, the monitor looks for the culprit during the freeze: it closes the programs on a list one by one until the picture is back. This is off at first, because closed programs lose what was not saved. **Copy for AI** copies all of it as text.
 
 ## Use
 
@@ -44,7 +46,7 @@ Each incident holds the 90 seconds before it, what the desktop was waiting for, 
 ## Safety
 
 - No check writes to a drive directly. The free-space test creates files in its own folder and deletes them.
-- Nothing is installed unless you turn on the monitor, which puts a copy of the app into `Program Files` and a task into the task scheduler. Turning it off removes both. It does not touch games, and reads no typing and no window contents.
+- Nothing is installed unless you turn on the monitor, which puts a copy of the app into `Program Files` and a task into the task scheduler. Turning it off removes both. It closes programs only if you allow that. It does not touch games, and reads no typing and no window contents.
 - Nothing is repaired or changed. The app tells you what to do and leaves it to you.
 - A load test can crash a PC that is already unstable. Save your work first.
 - The report for AI names your parts, drivers, programs with updates or crashes, and device ids. Read it before you share it if that bothers you.

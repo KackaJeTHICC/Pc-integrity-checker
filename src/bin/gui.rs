@@ -82,6 +82,8 @@ struct Watching {
     reader: Option<std::thread::JoinHandle<(bool, bool, monitor::History)>>,
     copied: bool,
     error: Option<String>,
+    /// The test at a freeze, and its steps as text.
+    trial: Option<(monitor::Trial, String)>,
     /// Turning it on or off takes seconds, so that runs on the side.
     job: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
 }
@@ -564,6 +566,27 @@ impl App {
             }
             ui.label(format!("When the picture freezes: press {} (you hear a sound), then do what you always do, such as the power button. Both get recorded.", monitor::HOTKEY));
             dim(ui, "It puts a copy of this app into the Programs folder and a task into the task scheduler. Turning it off removes both. It records program names, not what you type or see. Records stay on this PC for 30 days.");
+        });
+        ui.add_space(8.0);
+        card(ui, |ui| {
+            let (trial, text) = w.trial.get_or_insert_with(|| {
+                let t = monitor::Trial::load(&monitor::dir());
+                let text = t.steps.join("\n");
+                (t, text)
+            });
+            let mut changed = ui.checkbox(&mut trial.on, RichText::new("Find the culprit during a freeze").strong()).changed();
+            ui.label("If the desktop stays frozen for 8 seconds, the monitor closes the programs below one by one, 4 seconds apart, until the picture is back. Then it knows which one it was. Give it about a minute before you press the power button.");
+            dim(ui, "Closed programs lose what was not saved. The program in front and Windows itself are never closed.");
+            ui.collapsing("Programs it may close, in this order", |ui| {
+                changed |= ui.add(egui::TextEdit::multiline(text).desired_width(f32::INFINITY)).changed();
+                dim(ui, "One step per line, as in the task manager's details. Join programs that belong together with +.");
+            });
+            if changed {
+                trial.steps = text.lines().map(str::trim).filter(|l| !l.is_empty()).map(String::from).collect();
+                if let Err(e) = trial.save(&monitor::dir()) {
+                    w.error = Some(format!("The setting could not be saved: {e}"));
+                }
+            }
         });
         ui.add_space(8.0);
         ui.horizontal(|ui| {
