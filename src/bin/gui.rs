@@ -6,12 +6,25 @@ use pcic::engine::{Check, Places, Run, Tile};
 use pcic::model::*;
 use pcic::platform::{self, Drive};
 use pcic::resume::{self, Unfinished};
-use pcic::{ai, checks, journal, report, util};
+use pcic::{ai, checks, journal, monitor, report, util};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 fn main() -> eframe::Result {
+    // The same program is the background monitor.
+    let done = match std::env::args().nth(1).as_deref() {
+        Some("--monitor") => {
+            let limit = std::env::args().nth(2).and_then(|s| s.parse().ok()).map(Duration::from_secs);
+            Some(monitor::run(&monitor::dir(), limit))
+        }
+        Some("--monitor-on") => Some(platform::monitor_install()),
+        Some("--monitor-off") => Some(platform::monitor_remove()),
+        _ => None,
+    };
+    if let Some(r) = done {
+        std::process::exit(r.is_err() as i32);
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PC Integrity Checker")
@@ -26,6 +39,7 @@ fn main() -> eframe::Result {
 enum Page {
     Check,
     Results,
+    Monitor,
     Tools,
     Limits,
 }
@@ -43,6 +57,7 @@ struct App {
     unfinished: Vec<Unfinished>,
     /// The text for AI was just copied.
     copied: bool,
+    watching: Watching,
     notice: Option<String>,
     tool_notice: Option<String>,
     blocked: bool,
@@ -54,6 +69,41 @@ struct App {
     keys: BTreeSet<Key>,
     typing: bool,
     shown_check: Option<&'static str>,
+}
+
+/// State of the monitor page.
+#[derive(Default)]
+struct Watching {
+    installed: bool,
+    alive: bool,
+    history: monitor::History,
+    looked: Option<Instant>,
+    /// Reads the state and the records, away from the window.
+    reader: Option<std::thread::JoinHandle<(bool, bool, monitor::History)>>,
+    copied: bool,
+    error: Option<String>,
+    /// Turning it on or off takes seconds, so that runs on the side.
+    job: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
+}
+
+impl Watching {
+    fn refresh(&mut self) {
+        if self.job.as_ref().is_some_and(|j| j.is_finished())
+            && let Some(j) = self.job.take()
+        {
+            self.error = j.join().unwrap_or_else(|_| Err(anyhow::anyhow!("It crashed inside the app."))).err().map(|e| format!("{e:#}"));
+            self.looked = None;
+        }
+        if self.job.is_none() && self.looked.is_none_or(|l| l.elapsed() > Duration::from_secs(10)) {
+            self.looked = Some(Instant::now());
+            self.reader = Some(std::thread::spawn(|| (platform::monitor_installed(), monitor::alive(&monitor::dir()), monitor::load(&monitor::dir(), 30))));
+        }
+        if self.reader.as_ref().is_some_and(|r| r.is_finished())
+            && let Some(Ok(r)) = self.reader.take().map(|r| r.join())
+        {
+            (self.installed, self.alive, self.history) = r;
+        }
+    }
 }
 
 fn color(ui: &Ui, s: Status) -> Color32 {
@@ -144,6 +194,7 @@ impl App {
             report: report::latest(),
             unfinished: vec![],
             copied: false,
+            watching: Watching::default(),
             notice: None,
             tool_notice: None,
             blocked: false,
@@ -156,6 +207,10 @@ impl App {
             shown_check: None,
         };
         app.look_back();
+        // A new version of the app brings its new monitor along.
+        if app.admin && platform::monitor_installed() && platform::monitor_outdated() {
+            app.watching.job = Some(std::thread::spawn(platform::monitor_install));
+        }
         app
     }
 
@@ -477,6 +532,76 @@ impl App {
         }
     }
 
+    fn monitor_page(&mut self, ui: &mut Ui) {
+        ui.heading("Monitor");
+        dim(ui, "Watches in the background from sign-in on and records what happens around a freeze, a crash or a failed shutdown.");
+        ui.add_space(8.0);
+        if !platform::monitor_available() {
+            ui.label("Not available on this system yet.");
+            return;
+        }
+        let w = &mut self.watching;
+        w.refresh();
+        ui.ctx().request_repaint_after(Duration::from_secs(1));
+        card(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (text, status) = match (w.job.is_some(), w.installed, w.alive) {
+                    (true, ..) => ("Working...", Status::Info),
+                    (_, true, true) => ("On and recording", Status::Pass),
+                    (_, true, false) => ("On, but not recording. It tries again every minute", Status::Warn),
+                    _ => ("Off", Status::Unknown),
+                };
+                ui.label(RichText::new(text).color(color(ui, status)).strong());
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui.add_enabled(w.job.is_none(), Button::new(if w.installed { "Turn off" } else { "Turn on" })).clicked() {
+                        w.error = None;
+                        w.job = Some(std::thread::spawn(if w.installed { platform::monitor_remove } else { platform::monitor_install }));
+                    }
+                });
+            });
+            if let Some(e) = &w.error {
+                ui.label(RichText::new(e).color(color(ui, Status::Fail)));
+            }
+            ui.label(format!("When the picture freezes: press {} (you hear a sound), then do what you always do, such as the power button. Both get recorded.", monitor::HOTKEY));
+            dim(ui, "It puts a copy of this app into the Programs folder and a task into the task scheduler. Turning it off removes both. It records program names, not what you type or see. Records stay on this PC for 30 days.");
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            let h = &w.history;
+            ui.strong(format!("{} in the last 30 days", util::plural(h.incidents.len(), "incident", "incidents")));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button("Open folder").clicked() {
+                    let _ = std::fs::create_dir_all(monitor::dir());
+                    platform::open_path(&monitor::dir());
+                }
+                if ui.button(if w.copied { "Copied, now paste it" } else { "Copy for AI" }).clicked() {
+                    ui.ctx().copy_text(h.text());
+                    w.copied = true;
+                }
+            });
+        });
+        for s in w.history.suspects() {
+            ui.label(RichText::new(s).color(color(ui, Status::Warn)));
+        }
+        for i in w.history.incidents.iter().take(50) {
+            card(ui, |ui| {
+                egui::CollapsingHeader::new(RichText::new(format!("{}  {}", i.start.format("%Y-%m-%d %H:%M:%S"), i.title())).strong()).id_salt((i.start, i.kind as u8)).show(ui, |ui| {
+                    i.evidence().into_iter().for_each(|e| {
+                        ui.label(e);
+                    });
+                    if !i.notes.is_empty() {
+                        ui.add_space(4.0);
+                        ui.strong("In the minutes before");
+                        i.notes.iter().for_each(|n| dim(ui, format!("{}  {}", n.time.format("%H:%M:%S"), n.text)));
+                    }
+                });
+            });
+        }
+        if w.history.incidents.is_empty() {
+            dim(ui, "Nothing recorded so far.");
+        }
+    }
+
     fn tools_page(&mut self, ui: &mut Ui) {
         ui.heading("Tools");
         dim(ui, "Tests that need your eyes, ears or hands, or a restart.");
@@ -760,7 +885,7 @@ impl eframe::App for App {
             ui.label(RichText::new("PC Integrity Checker").strong());
             dim(ui, format!("Version {}", env!("CARGO_PKG_VERSION")));
             ui.add_space(14.0);
-            for (page, name) in [(Page::Check, "Check"), (Page::Results, "Results"), (Page::Tools, "Tools"), (Page::Limits, "Limits")] {
+            for (page, name) in [(Page::Check, "Check"), (Page::Results, "Results"), (Page::Monitor, "Monitor"), (Page::Tools, "Tools"), (Page::Limits, "Limits")] {
                 let name = if page == Page::Check && self.run.is_some() { "Running" } else { name };
                 if ui.add_sized([150.0, 32.0], Button::selectable(self.page == page, name)).clicked() {
                     self.page = page;
@@ -773,6 +898,7 @@ impl eframe::App for App {
                     Page::Check if self.run.is_some() => self.running_page(ui),
                     Page::Check => self.check_page(ui),
                     Page::Results => self.results_page(ui),
+                    Page::Monitor => self.monitor_page(ui),
                     Page::Tools => self.tools_page(ui),
                     Page::Limits => limits_page(ui),
                 });

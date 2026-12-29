@@ -135,21 +135,34 @@ impl Trace {
     }
 }
 
+/// Asks every card once per call.
+pub struct CardReader(Option<nvml::Nvml>);
+
+impl CardReader {
+    pub fn open() -> Self {
+        CardReader(nvml::Nvml::open())
+    }
+
+    pub fn read(&self) -> Vec<Sample> {
+        let mut now = self.0.as_ref().map(|n| n.read()).unwrap_or_default();
+        now.extend(super::gpu_sensors(self.0.is_some()));
+        now
+    }
+}
+
 /// Follows every graphics card until finished.
 pub struct GpuWatch(Sampler<Vec<(String, Trace)>>);
 
 impl GpuWatch {
     pub fn start() -> Self {
         GpuWatch(Sampler::start(|wait| {
-            let nvidia = nvml::Nvml::open();
+            let cards = CardReader::open();
             let mut list: Vec<(String, Trace)> = vec![];
             let mut last = false;
             loop {
                 // The first reading comes before the load, so that nothing counted
                 // during the test is missed.
-                let mut now = nvidia.as_ref().map(|n| n.read()).unwrap_or_default();
-                now.extend(super::gpu_sensors(nvidia.is_some()));
-                for s in &now {
+                for s in &cards.read() {
                     match list.iter_mut().find(|l| l.0 == s.key) {
                         Some(l) => l.1.add(s),
                         None => {

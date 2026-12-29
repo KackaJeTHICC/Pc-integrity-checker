@@ -1,16 +1,20 @@
 For Windows 11 (64-bit). **Download `pc-integrity-checker.exe`, start it and allow administrator rights.** Windows warns about an unknown publisher because the file is not signed. `pcic-cli.exe` is the command line version.
 
-## New
+## New: Monitor
 
-- **Continue an unfinished run.** If you close the app, press Stop, or the PC crashes or restarts, the next start offers to go on. Finished checks are kept. The drive read goes on at the spot it had reached, so a big hard drive can be read over several evenings. Any other check that was only half done starts again.
-- After a crash you can continue without the check that caused it. The crash stays in the final report.
-- **Report for AI.** "Copy report for AI" on the Results page copies everything as text: every result, what usually fixes it, what an AI must ask you first, and how to test again. Paste it into any AI assistant. "Save report" also saves it as a file, and every run keeps one.
-- Command line: `--resume` and `--ai FILE`.
+For faults that come at random and leave no trace, such as a frozen picture. Turn it on on the new **Monitor** page. It then runs in the background from every sign-in on and takes a reading each second.
 
-Runs that were cut short in 0.3.0 or older can't be continued, because those versions did not store enough.
+It records an incident when
+
+- Windows stops drawing the desktop,
+- a shutdown is asked for but the PC keeps running, which is what the power button does during some freezes,
+- the whole PC stands still or goes down,
+- you press **Ctrl+Alt+F9**. You hear a sound, even if the picture is frozen.
+
+Each incident keeps the 90 seconds before it, what the desktop was waiting for, and which programs were gone once it was over. After a few incidents the page names programs that stand out. **Copy for AI** copies everything as text.
+
+It records program names, not what you type or see, and keeps it on your PC for 30 days. It does not touch games. While a known anti-cheat program runs, it also skips the question what the desktop waits for. Turning it off removes it completely, except for the records.
 
 ## Not proven yet
 
-The automatic tests run on a virtual machine without a real graphics card, drive health data, PCIe links or USB devices. If one of those parts shows something odd, please report it.
-
-Save your work before a test. Load tests can crash a PC that is already unstable, which is the point.
+The automatic tests run on a virtual machine. They show that the monitor starts, records and can be removed. A real frozen picture can't be produced there, so your first freeze is the first real test.

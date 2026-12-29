@@ -21,6 +21,17 @@ If the PC crashes during a test, the next start says which test it died in. A no
 
 A run that was stopped, closed or cut short can go on later. Finished checks are kept, the drive read goes on at the spot it had reached, and a check that was only half done starts again. After a crash you can also leave out the check that caused it.
 
+## Monitor
+
+Some faults show up at random and leave no trace, such as a frozen picture. The **Monitor** page turns on a background program that starts with every sign-in and takes a reading each second: whether Windows still draws the desktop, programs that hang, CPU, RAM, drives, graphics card, Windows errors, devices, screens and sleep. It writes an incident when
+
+- the desktop stops being drawn,
+- a shutdown is asked for but the PC keeps running, which is what the power button does during some freezes,
+- the whole PC stands still or goes down,
+- you press Ctrl+Alt+F9.
+
+Each incident holds the 90 seconds before it, what the desktop was waiting for, and which programs were gone afterwards. After a few of them the page names programs that stand out. **Copy for AI** copies all of it as text.
+
 ## Use
 
 1. Download `pc-integrity-checker.exe` from the [releases page](https://github.com/KackaJeTHICC/Pc-integrity-checker/releases), start it and allow administrator rights. Windows warns about an unknown publisher because the file is not signed.
@@ -33,7 +44,8 @@ A run that was stopped, closed or cut short can go on later. Finished checks are
 ## Safety
 
 - No check writes to a drive directly. The free-space test creates files in its own folder and deletes them.
-- Nothing is installed, repaired or changed. The app tells you what to do and leaves it to you.
+- Nothing is installed unless you turn on the monitor, which puts a copy of the app into `Program Files` and a task into the task scheduler. Turning it off removes both. It does not touch games, and reads no typing and no window contents.
+- Nothing is repaired or changed. The app tells you what to do and leaves it to you.
 - A load test can crash a PC that is already unstable. Save your work first.
 - The report for AI names your parts, drivers, programs with updates or crashes, and device ids. Read it before you share it if that bothers you.
 - Network use: pings to your router and 1.1.1.1, a request to www.msftconnecttest.com (or www.microsoft.com) for the time, Windows Update, winget, and NVIDIA's driver lookup if you have an NVIDIA card. No report is ever sent anywhere. Reports and drive history stay in `%LOCALAPPDATA%\PC Integrity Checker`.
@@ -60,6 +72,7 @@ The programs end up in `target/release`. GitHub builds and tests every push on W
 - `src/checks`: tests that work on any system
 - `src/platform/win`, `src/platform/linux.rs`: everything specific to one system
 - `src/engine.rs`, `src/journal.rs`, `src/resume.rs`: running checks, surviving crashes and going on later
+- `src/monitor.rs`, `src/platform/win/watch.rs`: background monitoring
 - `src/report.rs`, `src/ai.rs`: reports for people and for AI assistants
 - `src/bin`: the window and the command line version
 

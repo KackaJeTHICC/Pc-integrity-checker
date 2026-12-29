@@ -6,10 +6,12 @@ mod net;
 mod pnp;
 mod query;
 mod usb;
+mod watch;
 
 pub use checks::checks;
 pub use disk::{DirectFile, drives, smart, volumes};
 pub use pnp::pcie_links;
+pub use watch::*;
 
 use super::*;
 use chrono::{DateTime, Local};
