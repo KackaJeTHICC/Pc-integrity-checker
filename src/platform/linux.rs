@@ -44,6 +44,52 @@ pub fn boot_time() -> Option<chrono::DateTime<chrono::Local>> {
 
 pub fn keep_awake() {}
 
+/// Background monitoring needs its own eyes here, which are still to be written.
+pub struct Watch;
+
+impl Watch {
+    pub fn start() -> Option<Self> {
+        None
+    }
+    pub fn signals(&mut self) -> Vec<crate::monitor::Signal> {
+        vec![]
+    }
+    pub fn read(&mut self) -> crate::monitor::Reading {
+        unreachable!("never started")
+    }
+    pub fn snapshot(&self, _full: bool) -> crate::monitor::Snapshot {
+        Default::default()
+    }
+}
+
+pub fn session_id() -> String {
+    String::new()
+}
+
+pub fn single_instance(path: &Path) -> Option<fs::File> {
+    fs::File::create(path).ok()
+}
+
+pub fn monitor_available() -> bool {
+    false
+}
+
+pub fn monitor_installed() -> bool {
+    false
+}
+
+pub fn monitor_outdated() -> bool {
+    false
+}
+
+pub fn monitor_install() -> anyhow::Result<()> {
+    anyhow::bail!("Monitoring is not available on this system yet.")
+}
+
+pub fn monitor_remove() -> anyhow::Result<()> {
+    Ok(())
+}
+
 pub fn hardware_errors_since(_since: chrono::DateTime<chrono::Local>) -> Vec<(String, usize)> {
     vec![]
 }

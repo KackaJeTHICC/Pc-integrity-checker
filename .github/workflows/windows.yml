@@ -61,6 +61,27 @@ jobs:
           ./target/release/pcic-cli.exe --only $list --set software_gpu=true --set cpu_seconds=20 --set cpu_core_seconds=2 --set gpu_seconds=10 --set combined_seconds=20 --set ram_percent=50 --set ram_fade_seconds=1 --set surface_percent=1 --set write_test_gb=1 --html report.html --json report.json --ai report-for-ai.md
           # Findings about the build machine are expected. Only a crash is not.
           if ($LASTEXITCODE -gt 2) { exit 1 } else { exit 0 }
+      - name: Turn the monitor on and off
+        if: success() || failure()
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          $app = "./target/release/pc-integrity-checker.exe"
+          $dir = "$env:LOCALAPPDATA/PC Integrity Checker/monitor"
+          # First straight away, to see readings even if tasks can't run here.
+          (Start-Process $app "--monitor 25" -PassThru -Wait).ExitCode
+          Get-Content "$dir/readings-*.jsonl","$dir/events-*.jsonl" | ForEach-Object { $_.Substring(0, [Math]::Min(900, $_.Length)) }
+          Get-Content "$dir/state.json"
+          if (-not (Select-String -Quiet '"reading"' "$dir/*.jsonl")) { "No readings"; exit 1 }
+          $on = (Start-Process $app "--monitor-on" -PassThru -Wait).ExitCode
+          "Turning on: $on"
+          Start-Sleep 15
+          schtasks /Query /TN "PC Integrity Checker Monitor" /V /FO LIST
+          Get-Process pc-integrity-monitor -ErrorAction SilentlyContinue | Format-Table Id, CPU, WorkingSet, SessionId
+          $off = (Start-Process $app "--monitor-off" -PassThru -Wait).ExitCode
+          "Turning off: $off"
+          if ($on -ne 0 -or $off -ne 0 -or (Test-Path "$env:ProgramFiles/PC Integrity Checker")) { exit 1 }
+          exit 0
       - name: Kill a run and go on with it
         if: success() || failure()
         timeout-minutes: 5
