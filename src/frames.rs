@@ -32,6 +32,16 @@ fn rhythm(times: &[f64], length: f64) -> Option<(f64, f64, f64)> {
     (count > 0).then(|| (count as f64 / busy.max(0.001), longest.0, longest.1))
 }
 
+/// The step that took longest from its start to its end, if that is a pause. A
+/// step that never ended counts until the end of the recording.
+fn stuck(starts: &[f64], stops: &[f64], length: f64) -> Option<(f64, f64, bool)> {
+    let steps = starts.iter().map(|s| {
+        let stop = stops.get(stops.partition_point(|e| e < s));
+        (stop.unwrap_or(&length) - s, *s, stop.is_some())
+    });
+    steps.max_by(|a, b| a.0.total_cmp(&b.0)).filter(|s| s.0 >= PAUSE)
+}
+
 /// One line per stream, the ones that paused first.
 pub fn describe(streams: &[Stream], start: DateTime<Local>, length: f64) -> Vec<String> {
     let clock = |s: f64| (start + chrono::Duration::milliseconds((s * 1000.0) as i64)).format("%H:%M:%S%.3f");
@@ -54,6 +64,19 @@ pub fn describe(streams: &[Stream], start: DateTime<Local>, length: f64) -> Vec<
     lines.sort();
     if !streams.iter().any(|s| s.who.eq_ignore_ascii_case("dwm.exe")) {
         out.push("Nothing came from dwm.exe, which draws the desktop, in all that time".into());
+    }
+    // The best hint there is: the very step the desktop hung in.
+    for s in streams.iter().filter(|s| s.who.eq_ignore_ascii_case("dwm.exe")) {
+        let Some(step) = s.what.strip_suffix(" Start") else { continue };
+        let ends = streams.iter().find(|e| e.who == s.who && e.what.strip_suffix(" Stop") == Some(step));
+        // Work for the card is finished elsewhere.
+        if let (Some(e), Some((time, from, ended))) = (ends, ends.and_then(|e| stuck(&s.times, &e.times, length)))
+            && !e.times.is_empty()
+            && step.starts_with("SCHEDULE_")
+        {
+            let end = if ended { format!("took {time:.1} s") } else { format!("had not finished {time:.1} s later") };
+            out.push(format!("dwm.exe got stuck inside the step {step}, which began at {} and {end}", clock(from)));
+        }
     }
     out.extend(lines.into_iter().take(MOST).map(|l| l.3));
     out
@@ -80,6 +103,8 @@ mod tests {
         assert!(text[1..3].iter().any(|l| l.starts_with("dwm.exe, Present: about 50 a second, paused for 12.0 s")), "{text:#?}");
         assert!(text[1..3].iter().any(|l| l.contains("VSyncDPC") && l.contains("did not come back within 10.0 s")), "{text:#?}");
         assert!(text[3].starts_with("game.exe, Present: about 100 a second, never paused"), "{text:#?}");
+        let list = [s("dwm.exe", "SCHEDULE_PRESENT Start", every(0.1, &|t| t < 20.05)), s("dwm.exe", "SCHEDULE_PRESENT Stop", every(0.1, &|t| t < 19.95))];
+        assert!(describe(&list, Local::now(), 60.0)[1].contains("stuck inside the step SCHEDULE_PRESENT") && describe(&list, Local::now(), 60.0)[1].contains("had not finished 40.0 s later"));
         assert!(describe(&[], Local::now(), 60.0)[1].starts_with("Nothing came from dwm.exe"));
     }
 }

@@ -106,7 +106,8 @@ fn choose(provider: &GUID) -> Vec<(EVENT_DESCRIPTOR, String)> {
                 WANTED.contains(&task.as_str())
             } else {
                 let t = task.to_uppercase();
-                ["PRESENT", "FLIP", "RENDER"].iter().any(|k| t.contains(k))
+                // The rest is bookkeeping, or about headsets, magnifiers and pens.
+                ["SCHEDULE_PRESENT", "SCHEDULE_RENDER", "DIRECTFLIP", "OVERLAY_PRESENT", "INDEPENDENTFLIP", "ETWGUID_PRESENT", "UNPRESENTED", "RENDERSKIPPED", "FLIP_CONSUMED"].iter().any(|k| t.contains(k)) && !["STATS", "HISTORYTOKEN", "RENDERTIME"].iter().any(|k| t.contains(k))
             };
             good.then_some((*d, task))
         })
@@ -269,6 +270,9 @@ mod tests {
                 println!("{} v{} level {} keyword {:#x} {name}", d.Id, d.Version, d.Level, d.Keyword);
             }
             assert!(!list.is_empty());
+        }
+        for name in ["SCHEDULE_PRESENT", "SCHEDULE_RENDER"] {
+            assert!(choose(&DESKTOP).iter().any(|k| k.1 == name), "{name}");
         }
         let kernel = choose(&KERNEL);
         for name in ["Present", "VSyncDPC", "QueuePacket"] {
