@@ -82,6 +82,44 @@ jobs:
           "Turning off: $off"
           if ($on -ne 0 -or $off -ne 0 -or (Test-Path "$env:ProgramFiles/PC Integrity Checker")) { exit 1 }
           exit 0
+      - name: Freeze the desktop and fail a shutdown under the monitor
+        if: success() || failure()
+        timeout-minutes: 5
+        shell: pwsh
+        run: |
+          Add-Type -TypeDefinition @'
+          using System; using System.Diagnostics; using System.Runtime.InteropServices;
+          public static class Desk {
+            [DllImport("ntdll.dll")] public static extern int NtSuspendProcess(IntPtr p);
+            [DllImport("ntdll.dll")] public static extern int NtResumeProcess(IntPtr p);
+            [DllImport("kernel32.dll")] public static extern IntPtr OpenProcess(uint access, bool inherit, int pid);
+            [DllImport("user32.dll", CharSet=CharSet.Unicode)] public static extern IntPtr FindWindow(string c, string t);
+            [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr h, uint m, IntPtr w, IntPtr l);
+          }
+          '@
+          [Diagnostics.Process]::EnterDebugMode()
+          $m = Start-Process ./target/release/pc-integrity-checker.exe "--monitor 85" -PassThru
+          $n = Start-Process notepad -PassThru
+          Start-Sleep 10
+          $dwm = Get-Process dwm | Where-Object SessionId -eq (Get-Process -Id $PID).SessionId
+          $h = [Desk]::OpenProcess(0x800, $false, $dwm.Id)
+          "Handle to dwm: $h"
+          "Suspended: $([Desk]::NtSuspendProcess($h))"
+          Start-Sleep 9
+          "Resumed: $([Desk]::NtResumeProcess($h))"
+          Start-Sleep 5
+          "Shutdown question answered: $([Desk]::SendMessage([Desk]::FindWindow('pcic-monitor', $null), 0x11, 0, 0))"
+          Start-Sleep 2
+          Stop-Process $n.Id -ErrorAction SilentlyContinue
+          Get-Process Notepad -ErrorAction SilentlyContinue | Stop-Process
+          $m.WaitForExit()
+          $log = Get-Content "$env:LOCALAPPDATA/PC Integrity Checker/monitor/events-*.jsonl" | ForEach-Object { ($_ | ConvertFrom-Json) }
+          $log | Where-Object incident | ForEach-Object { $i = $_.incident; "$($i.start) $($i.kind): $($i.detail)"; "  waits: $($i.snapshot.waits -join ' | ')"; "  busiest: $($i.snapshot.busiest -join ', ')"; "  closed: $($i.closed -join ', ')"; "  readings before: $($i.before.Count)" }
+          $log | Where-Object end | ForEach-Object { "End after $($_.end.seconds) s, closed: $($_.end.closed -join ', ')" }
+          $log | Where-Object note | ForEach-Object { "$($_.note.time) $($_.note.text)" } | Select-Object -Last 20
+          $kinds = @($log | Where-Object incident | ForEach-Object { $_.incident.kind })
+          if ($kinds -notcontains "frozen" -or $kinds -notcontains "failedshutdown") { "Something was missed: $kinds"; exit 1 }
+          exit 0
       - name: Kill a run and go on with it
         if: success() || failure()
         timeout-minutes: 5
