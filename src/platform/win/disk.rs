@@ -159,6 +159,13 @@ fn describe(path: &str) -> Option<Drive> {
     })
 }
 
+/// Free bytes where this folder is.
+pub fn free(dir: &std::path::Path) -> Option<u64> {
+    let mut free = 0u64;
+    unsafe { GetDiskFreeSpaceExW(&HSTRING::from(dir), Some(&mut free), None, None).ok()? };
+    Some(free)
+}
+
 pub fn volumes() -> Vec<Volume> {
     const DRIVE_FIXED: u32 = 3;
     let mask = unsafe { GetLogicalDrives() };
