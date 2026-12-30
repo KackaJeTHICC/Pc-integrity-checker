@@ -147,6 +147,26 @@ impl Watching {
     }
 }
 
+/// Puts text into the clipboard of the system.
+fn copy(text: String) -> Result<(), arboard::Error> {
+    // On Linux the text only stays as long as this lives.
+    static CLIPBOARD: std::sync::Mutex<Option<arboard::Clipboard>> = std::sync::Mutex::new(None);
+    let mut c = CLIPBOARD.lock().unwrap_or_else(|e| e.into_inner());
+    if c.is_none() {
+        *c = Some(arboard::Clipboard::new()?);
+    }
+    c.as_mut().map_or(Ok(()), |c| c.set_text(text))
+}
+
+/// Other programs get the text, not only this one.
+#[cfg(windows)]
+#[test]
+fn copied_text_reaches_other_programs() {
+    copy("PCIC test, ä".into()).unwrap();
+    let out = std::process::Command::new("powershell").args(["-NoProfile", "-Command", "(Get-Clipboard) -eq ('PCIC test, ' + [char]0xE4)"]).output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stdout).contains("True"), "{out:?}");
+}
+
 fn sentence(text: &str) -> String {
     text[..1].to_uppercase() + &text[1..]
 }
@@ -516,8 +536,10 @@ impl App {
             ui.label(RichText::new(report::headline(r)).size(18.0).color(color(ui, r.worst())).strong());
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button(if self.copied { "Copied, now paste it" } else { "Copy report for AI" }).on_hover_text("Copies everything as text, with instructions. Paste it into an AI assistant so it can fix what was found.").clicked() {
-                    ui.ctx().copy_text(ai::text(r));
-                    self.copied = true;
+                    match copy(ai::text(r)) {
+                        Ok(()) => self.copied = true,
+                        Err(e) => self.notice = Some(format!("Could not copy: {e}. 'Save report' writes the same text to a file.")),
+                    }
                 }
                 if ui.button("Save report").on_hover_text("Puts a web page, a data file and the text for AI in your Documents folder.").clicked() {
                     match report::save(r, &platform::documents_dir()) {
@@ -540,6 +562,9 @@ impl App {
                 }
                 dim(ui, format!("Not finished: {}.", u.summary()));
             });
+        }
+        if let Some(n) = &self.notice {
+            ui.label(n);
         }
         let Some(r) = &self.report else { return };
         ui.add_space(8.0);
@@ -623,8 +648,10 @@ impl App {
                     platform::open_path(&monitor::dir());
                 }
                 if ui.button(if w.copied { "Copied, now paste it" } else { "Copy for AI" }).clicked() {
-                    ui.ctx().copy_text(h.text());
-                    w.copied = true;
+                    match copy(h.text()) {
+                        Ok(()) => w.copied = true,
+                        Err(e) => w.error = Some(format!("Could not copy: {e}")),
+                    }
                 }
             });
         });
