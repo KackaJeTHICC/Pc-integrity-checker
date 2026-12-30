@@ -6,6 +6,7 @@ use crate::frames::{DRIVER, Stream, describe};
 use chrono::{DateTime, Local};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use windows::Win32::System::Diagnostics::Etw::*;
 use windows::core::{GUID, HSTRING, PCWSTR, PWSTR, w};
 
@@ -17,6 +18,52 @@ const DESKTOP: GUID = GUID::from_u128(0x9e9bba3c_2e38_40cb_99f4_9e8281425164);
 const WANTED: [&str; 12] = [
     "Present", "Flip", "FlipMultiPlaneOverlay", "MMIOFlip", "MMIOFlipMultiPlaneOverlay", "IndependentFlip", "VSyncDPC", "VSyncDPCMultiPlane", "HSyncDPCMultiPlane", "PresentHistory", "PresentHistoryDetailed", "QueuePacket",
 ];
+/// What hangs on each output, by the number the driver events use. Asked in
+/// good times, because the question may hang during a freeze.
+static SCREENS: Mutex<BTreeMap<u32, String>> = Mutex::new(BTreeMap::new());
+
+pub fn learn_screens() {
+    let found = screens();
+    if !found.is_empty() {
+        *SCREENS.lock().unwrap_or_else(|e| e.into_inner()) = found;
+    }
+}
+
+fn screens() -> BTreeMap<u32, String> {
+    use windows::Win32::Devices::Display::*;
+    let mut out: BTreeMap<u32, String> = BTreeMap::new();
+    unsafe {
+        let (mut np, mut nm) = (0, 0);
+        if GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &mut np, &mut nm).is_err() {
+            return out;
+        }
+        let mut paths = vec![DISPLAYCONFIG_PATH_INFO::default(); np as usize];
+        let mut modes = vec![DISPLAYCONFIG_MODE_INFO::default(); nm as usize];
+        if QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &mut np, paths.as_mut_ptr(), &mut nm, modes.as_mut_ptr(), None).is_err() {
+            return out;
+        }
+        for p in paths.iter().take(np as usize) {
+            let t = p.targetInfo;
+            let mut n = DISPLAYCONFIG_TARGET_DEVICE_NAME::default();
+            n.header = DISPLAYCONFIG_DEVICE_INFO_HEADER { r#type: DISPLAYCONFIG_DEVICE_INFO_GET_TARGET_NAME, size: size_of_val(&n) as u32, adapterId: t.adapterId, id: t.id };
+            let name = if DisplayConfigGetDeviceInfo(&mut n.header) == 0 { String::from_utf16_lossy(&n.monitorFriendlyDeviceName).trim_end_matches('\0').to_string() } else { String::new() };
+            let link = match t.outputTechnology {
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EXTERNAL => "DisplayPort",
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HDMI => "HDMI",
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DVI => "DVI",
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_HD15 => "VGA",
+                DISPLAYCONFIG_OUTPUT_TECHNOLOGY_INTERNAL | DISPLAYCONFIG_OUTPUT_TECHNOLOGY_DISPLAYPORT_EMBEDDED => "built in",
+                _ => "other link",
+            };
+            let rate = t.refreshRate.Numerator as f64 / t.refreshRate.Denominator.max(1) as f64;
+            let text = format!("{}, {rate:.0} Hz, {link}", if name.is_empty() { "unnamed monitor" } else { &name });
+            // Two cards can both have a first screen.
+            out.entry(p.sourceInfo.id).and_modify(|o| *o += &format!(" or {text}")).or_insert(text);
+        }
+    }
+    out
+}
+
 /// Buffers of 256 KB, 48 MB together, which hold a minute or more.
 const BUFFER_KB: u32 = 256;
 const BUFFERS: u32 = 192;
@@ -194,7 +241,7 @@ unsafe extern "system" fn each(event: *mut EVENT_RECORD) {
         .or_insert_with(|| {
             let (task, step) = sized(|p, n| unsafe { TdhGetEventInformation(event, None, Some(p as *mut _), n) }).map_or_else(|| (format!("Event {}", d.Id), String::new()), |i| names(&i));
             // Only signals of the screens themselves are worth splitting.
-            let fields: [&'static [u16]; 2] = unsafe { [w!("VidPnTargetId").as_wide_with_end(), w!("VidPnSourceId").as_wide_with_end()] };
+            let fields: [&'static [u16]; 2] = unsafe { [w!("VidPnSourceId").as_wide_with_end(), w!("VidPnTargetId").as_wide_with_end()] };
             let screen = fields.into_iter().find(|f| (task.contains("Sync") || task.starts_with("MMIO")) && property(event, f).is_some());
             let step = if step.is_empty() || step == "Info" { String::new() } else { format!(" {step}") };
             (format!("{task}{step}"), screen)
@@ -224,12 +271,13 @@ fn read(file: &Path, programs: &HashMap<u32, String>) -> anyhow::Result<Vec<Stri
         anyhow::ensure!(r.is_ok(), "The recording could not be read, Windows error {}", r.0);
     }
     anyhow::ensure!(reader.first != 0, "The recording is empty");
+    let screens = SCREENS.lock().unwrap_or_else(|e| e.into_inner()).clone();
     let seconds = |t: i64| (t - reader.first) as f64 / 1e7;
     // Several processes of one program count as one.
     let mut merged: BTreeMap<(String, String), Vec<f64>> = BTreeMap::new();
     for ((pid, screen, what), times) in &reader.streams {
         let who = match (pid, screen) {
-            (0, Some(s)) => format!("{DRIVER}, screen {s}"),
+            (0, Some(s)) => format!("{DRIVER}, screen {s}{}", screens.get(s).map_or(String::new(), |n| format!(" ({n})"))),
             (0, None) => DRIVER.into(),
             (p, _) => programs.get(p).cloned().unwrap_or_else(|| format!("program {p}")),
         };
@@ -244,7 +292,13 @@ fn read(file: &Path, programs: &HashMap<u32, String>) -> anyhow::Result<Vec<Stri
         .collect();
     // Windows counts from 1601 in steps of 100 ns.
     let begin = DateTime::from_timestamp_micros(reader.first / 10 - 11_644_473_600_000_000).unwrap_or_default().with_timezone(&Local);
-    Ok(describe(&streams, begin, seconds(reader.last)))
+    let mut lines = describe(&streams, begin, seconds(reader.last));
+    for (n, name) in &screens {
+        if !streams.iter().any(|s| s.what.contains("VSync") && s.who.starts_with(&format!("{DRIVER}, screen {n} "))) {
+            lines.push(format!("No refresh signal at all came from screen {n} ({name}). That is normal if nothing changed on it, and a fault if it should have shown something new"));
+        }
+    }
+    Ok(lines)
 }
 
 trait WithEnd {

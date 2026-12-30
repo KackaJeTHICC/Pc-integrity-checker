@@ -185,6 +185,7 @@ unsafe extern "system" fn window(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM)
         }
         WM_DISPLAYCHANGE => {
             excuse();
+            std::thread::spawn(trace::learn_screens);
             note(format!("The screen setup changed or was reset, main screen {} x {}", l.0 & 0xFFFF, l.0 >> 16 & 0xFFFF));
         }
         WM_DEVICECHANGE => {
@@ -255,15 +256,22 @@ fn window_thread() {
 /// Asks Windows again and again to finish a frame. While the desktop hangs, the
 /// question hangs with it.
 fn draw_thread(shared: &Shared) {
+    let long = Duration::from_secs(3);
     loop {
         let begin = Instant::now();
         let ok = unsafe { windows::Win32::Graphics::Dwm::DwmFlush() }.is_ok();
-        {
+        let stuck = {
             let mut d = lock(&shared.draw);
-            d.last = ok.then(Instant::now);
+            let stuck = d.last.is_some_and(|l| l.max(d.excused).elapsed() >= long);
+            // Windows gives up on the question after some 20 seconds of a
+            // freeze. That is no answer, so the last one keeps getting older.
+            if ok || !stuck {
+                d.last = ok.then(Instant::now);
+            }
             d.ms = begin.elapsed().as_secs_f64() * 1000.0;
-        }
-        if ok && begin.elapsed() >= Duration::from_secs(3) {
+            stuck
+        };
+        if ok && stuck {
             send(Signal::Back(Local::now()));
         }
         std::thread::sleep(Duration::from_millis(500));
@@ -446,6 +454,7 @@ impl Watch {
             std::thread::spawn(move || body(&s));
         }
         std::thread::spawn(|| {
+            trace::learn_screens();
             let text = match trace::start() {
                 Ok(()) => "The graphics system is being recorded".into(),
                 Err(e) => format!("The graphics system can't be recorded: {e}"),

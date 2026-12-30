@@ -356,6 +356,8 @@ impl Judge {
                 self.frozen = Some((start, snapshot.programs.clone()));
                 out.push(Line::Incident(Box::new(self.incident(start, Kind::Frozen, "Windows stopped drawing the desktop".into(), snapshot))));
             }
+            // No answer is no sign of life.
+            (false, Some(f)) if r.draw_age.is_none() && !slept => self.frozen = Some(f),
             (false, Some((start, programs))) => out.push(Line::End { start, seconds: (now - start).num_milliseconds() as f64 / 1000.0, closed: gone(&programs, &look(false).programs) }),
             (_, frozen) => self.frozen = frozen,
         }
@@ -709,6 +711,16 @@ impl History {
         let mut out: Vec<(usize, String)> = times.into_iter().filter(|t| t.1 >= 2).map(|(n, t)| (t, format!("{n}: closed by the end of {t} of {} incidents", ended.len()))).collect();
         out.sort_by_key(|o| std::cmp::Reverse(o.0));
         let mut out: Vec<String> = out.into_iter().take(12).map(|o| o.1).collect();
+        let mut screens: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for line in self.incidents.iter().flat_map(|i| &i.frames).filter_map(|l| l.strip_prefix(crate::frames::STALLED)) {
+            if let Some((who, rest)) = line.split_once(" stopped refreshing at ") {
+                // Incidents close together show the same moment.
+                screens.entry(who).or_default().insert(rest.split_whitespace().next().unwrap_or_default());
+            }
+        }
+        for (who, times) in screens {
+            out.insert(0, format!("The output to {who} stopped refreshing {} and held up the whole desktop", plural(times.len(), "time", "times")));
+        }
         let mut proof: BTreeMap<&str, usize> = BTreeMap::new();
         for name in self.incidents.iter().flat_map(|i| &i.end).filter_map(|e| e.strip_prefix(BROUGHT_BACK)?.split(", within").next()) {
             *proof.entry(name).or_default() += 1;
@@ -921,6 +933,17 @@ mod tests {
         // Off, or with a shutdown under way, it keeps its hands still.
         assert_eq!(t.next(&Trial::default(), &at(30, 9.0), false, &programs), (vec![], None));
         assert_eq!(t.next(&trial, &at(31, 10.0), true, &programs), (vec![], None));
+    }
+
+    #[test]
+    fn a_freeze_is_not_over_because_the_question_fails() {
+        let look = |_: bool| Snapshot::default();
+        let mut j = Judge::default();
+        j.step(reading(0), vec![], &look);
+        assert!(j.step(Reading { draw_age: Some(4.0), ..reading(4) }, vec![], &look).iter().any(|l| matches!(l, Line::Incident(i) if i.kind == Kind::Frozen)));
+        let ends = |l: Vec<Line>| l.iter().any(|l| matches!(l, Line::End { .. }));
+        assert!(!ends(j.step(Reading { draw_age: None, ..reading(5) }, vec![], &look)));
+        assert!(ends(j.step(reading(6), vec![], &look)));
     }
 
     #[test]
