@@ -188,7 +188,13 @@ impl Default for Trial {
 
 impl Trial {
     pub fn load(dir: &Path) -> Self {
-        std::fs::read(dir.join("trial.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+        let mut t: Trial = std::fs::read(dir.join("trial.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default();
+        // The list as it was before 0.5.3, never changed by hand.
+        let new = Trial::default().steps;
+        if t.steps == new[1..] {
+            t.steps = new;
+        }
+        t
     }
 
     pub fn save(&self, dir: &Path) -> io::Result<()> {
@@ -612,7 +618,7 @@ pub fn run(dir: &Path, limit: Option<Duration>) -> anyhow::Result<()> {
             watch.sound();
             said.push(Signal::Note(Note::new("Played a sound: this freeze is being recorded")));
         }
-        if frozen && !this_one && reading.draw_age.is_none_or(|a| a >= 12.0) {
+        if frozen && !this_one && reading.draw_age.is_none_or(|a| a >= 7.0) {
             this_one = true;
             let picture = pictured.is_none_or(|p| p.elapsed() >= Duration::from_secs(1800));
             if picture {
@@ -630,7 +636,7 @@ pub fn run(dir: &Path, limit: Option<Duration>) -> anyhow::Result<()> {
                 told = text;
             }
         }
-        let trial = if reading.draw_age.is_some_and(|a| a >= FROZEN) { Trial::load(dir) } else { Trial::default() };
+        let trial = if reading.draw_age.is_some_and(|a| a >= FROZEN) && !watch.examining() { Trial::load(dir) } else { Trial::default() };
         // After the records are safe.
         let (close, text) = trying.next(&trial, &reading, judge.shutdown_asked().is_some(), &|| watch.snapshot(false).programs);
         said.extend(text.map(|t| Signal::Note(Note::new(t))));

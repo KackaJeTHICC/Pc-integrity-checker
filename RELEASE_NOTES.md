@@ -5,7 +5,7 @@ If the monitor is on, starting this version updates it.
 ## New
 
 - **The monitor looks for the exact step that fails in a freeze.** It records every order from Windows to the graphics driver to turn a screen's refresh signal on or off, and through which drivers the order came. It also records the raw signals, what each waiting picture waits for, and power changes. The incident then says "Where it broke": Windows, or the driver and card.
-- After 12 seconds of a freeze it asks the card whether each output still runs, saves a snapshot of the Windows kernel, counts the card's interrupts, and asks each output for a new refresh signal. That last request can end the freeze.
+- After 7 seconds of a freeze it asks the card whether each output still runs, saves a snapshot of the Windows kernel, counts the card's interrupts, and asks each output for a new refresh signal. That last request can end the freeze.
 - **Delete all logs** in the settings and its size. It asks once before it deletes.
 
 ## Good to know

@@ -88,6 +88,11 @@ jobs:
         timeout-minutes: 5
         shell: pwsh
         run: cargo test --release --lib a_snapshot_can_be_taken -- --ignored --nocapture
+      - name: Read graphics events in full
+        if: success() || failure()
+        timeout-minutes: 3
+        shell: pwsh
+        run: cargo test --release --lib events_are_read_in_full -- --ignored --nocapture
       - name: Freeze the desktop and fail a shutdown under the monitor
         if: success() || failure()
         timeout-minutes: 5
@@ -107,7 +112,7 @@ jobs:
           $dir = New-Item -ItemType Directory -Force "$env:LOCALAPPDATA/PC Integrity Checker/monitor"
           '{"on": true, "steps": ["charmap.exe", "notepad.exe"]}' | Set-Content "$dir/trial.json"
           Start-Process charmap; Start-Process notepad
-          $m = Start-Process ./target/release/pc-integrity-checker.exe "--monitor 140" -PassThru
+          $m = Start-Process ./target/release/pc-integrity-checker.exe "--monitor 170" -PassThru
           # Something else in front, because the program in front is never closed.
           Start-Process winver
           Start-Sleep 10
@@ -117,7 +122,7 @@ jobs:
           "Suspended: $([Desk]::NtSuspendProcess($h))"
           # Notepad plays the program that holds the picture up. The monitor has to
           # find that out by closing Character Map first and Notepad second.
-          $end = (Get-Date).AddSeconds(35)
+          $end = (Get-Date).AddSeconds(70)
           while ((Get-Process notepad -ErrorAction SilentlyContinue) -and (Get-Date) -lt $end) { Start-Sleep -Milliseconds 100 }
           Start-Sleep -Milliseconds 500
           "Resumed: $([Desk]::NtResumeProcess($h))"
