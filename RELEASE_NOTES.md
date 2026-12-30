@@ -1,19 +1,18 @@
 For Windows 11 (64-bit). **Download `pc-integrity-checker.exe`, start it and allow administrator rights.** Windows warns about an unknown publisher because the file is not signed. `pcic-cli.exe` is the command line version.
 
-## New: the monitor records the graphics system
+If the monitor is on, starting this version updates it.
 
-Turn on the monitor on the **Monitor** page, if you have not yet. If it already runs, starting this version updates it.
+## New
 
-Windows now keeps the last minute or so of its graphics system in memory for the monitor: every picture that dwm.exe (it draws the desktop) and the programs hand over, and every signal of the graphics driver and the screens. When the picture freezes, when you press **Ctrl+Alt+F9** or when a shutdown is asked for, such as with the power button, it goes into a file. A second one follows after the picture is back.
+- The recording names the screen that holds everything up. If an output stops refreshing while a new picture waits for it, dwm.exe gets stuck and all screens stand still. The app now says which monitor that was, its refresh rate and its connection, and counts it over several freezes.
+- Screens with no refresh signal at all are listed too.
 
-The incident then says in plain lines who stopped and when: dwm.exe, one program, the driver, or one screen. If dwm.exe hung inside one step, it names the step. **Copy for AI** includes it. The files (`.etl`) open in Microsoft's Windows Performance Analyzer. The last 6 are kept.
+## Fixed
 
-It listens to Windows and touches no other program. It uses 48 MB of RAM while the monitor is on.
+- A long freeze was noted as over after about 21 seconds, because Windows stops answering the question the monitor asks. No answer no longer counts as recovered.
 
-## Also
-
-- The waiting state of the desktop is asked again for every incident that is more than 4 seconds apart.
+This comes from the first real freeze the monitor caught: one of three screens stopped, and the desktop waited 22 minutes for it.
 
 ## Not proven yet
 
-The tests stop the desktop of a virtual machine on purpose and check that the recording is there. A virtual machine has no AMD or NVIDIA driver, so what the recording shows on real cards is only known after the first one from a real PC.
+The rule for naming a screen is built on one real recording. A stopped output says where it hangs, not why: driver, card, cable and monitor all remain possible.
