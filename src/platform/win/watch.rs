@@ -8,6 +8,7 @@
 
 use super::super::sensors::CardReader;
 use super::{env_dir, memory, pnp, query, system_tool, trace};
+use crate::monitor::CHECKED;
 use crate::monitor::{Card, HOTKEY, Note, Reading, SECURE, Signal, Snapshot, comings_and_goings};
 use crate::util::bytes;
 use chrono::Local;
@@ -493,11 +494,11 @@ impl Watch {
         }
         std::thread::spawn(|| {
             trace::learn_screens();
-            let text = match trace::start() {
-                Ok(()) => "The graphics system is being recorded".into(),
-                Err(e) => format!("The graphics system can't be recorded: {e}"),
+            let texts = match trace::start() {
+                Ok(problems) => [vec!["The graphics system is being recorded".into()], problems].concat(),
+                Err(e) => vec![format!("The graphics system can't be recorded: {e}")],
             };
-            send(Signal::Note(Note::new(text)));
+            texts.into_iter().for_each(|t| send(Signal::Note(Note::new(t))));
         });
         let s = shared.clone();
         std::thread::spawn(move || log_thread(&s, &tx));
@@ -518,6 +519,25 @@ impl Watch {
             for (time, lines) in trace::leftovers(&dir, &names) {
                 send(Signal::Frames { time, lines });
             }
+        });
+    }
+
+    /// Looks at a freeze from all sides, after the frames are saved: do the
+    /// outputs run, what is the kernel stuck in, and does a new request wake it.
+    pub fn examine(&self, dir: &Path, picture: bool) {
+        let dir = dir.to_path_buf();
+        std::thread::spawn(move || {
+            let _one = lock(&SAVING);
+            let say = |t: String| send(Signal::Note(Note::new(format!("{CHECKED}{t}"))));
+            super::probe::outputs().into_iter().for_each(say);
+            if picture {
+                say(super::dump::take(&dir, super::dump::FREE).unwrap_or_else(|e| format!("no snapshot of the Windows kernel: {e:#}")));
+            }
+            // Last, because it can end the freeze.
+            let mut answers = vec![];
+            let counted = trace::interrupts(&dir, || answers = super::probe::wake());
+            answers.into_iter().for_each(say);
+            say(counted.unwrap_or_else(|e| format!("interrupts were not counted: {e:#}")));
         });
     }
 
@@ -762,7 +782,7 @@ fn chains(shell: &[Program], all: &[Program]) -> Vec<String> {
     out
 }
 
-fn debug_right(on: bool) {
+pub fn debug_right(on: bool) {
     unsafe {
         let mut token = HANDLE::default();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token).is_err() {
@@ -902,6 +922,21 @@ pub fn monitor_install() -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&file);
     made?;
     tasks(&["/Run", "/TN", TASK])
+}
+
+/// Deletes all recordings. The monitor pauses for it and then starts fresh.
+pub fn delete_logs() -> anyhow::Result<()> {
+    let on = monitor_installed();
+    if on {
+        let _ = tasks(&["/End", "/TN", TASK]);
+        // The task tries again by itself every minute, so this has a minute.
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    let done = crate::monitor::delete_logs(&crate::monitor::dir());
+    if on {
+        tasks(&["/Run", "/TN", TASK])?;
+    }
+    done
 }
 
 /// Stops the monitor and removes it. What it recorded stays.

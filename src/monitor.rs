@@ -206,6 +206,8 @@ const TRY_AFTER: f64 = 8.0;
 /// Time a step gets to show an effect.
 const TRY_EVERY: f64 = 4.0;
 const BROUGHT_BACK: &str = "The picture came back after closing ";
+/// Start of the notes about looks taken during a freeze.
+pub const CHECKED: &str = "Checked during the freeze: ";
 const CAME_BACK: &str = "The picture came back";
 
 /// A trial under way.
@@ -507,12 +509,46 @@ fn days(dir: &Path, kind: &str) -> Vec<(NaiveDate, PathBuf)> {
     list
 }
 
+/// Files of the recordings, and only those. The settings stay.
+fn logs(dir: &Path) -> Vec<PathBuf> {
+    const NAMES: [(&str, &[&str]); 6] = [("events-", &["jsonl"]), ("readings-", &["jsonl"]), ("frames-", &["etl", "part", "txt"]), ("signals-", &["etl", "part"]), ("orders-", &["etl", "part"]), ("kernel-", &["dmp"])];
+    [dir.to_path_buf(), dir.join("keep")]
+        .iter()
+        // Never through a link to somewhere else.
+        .filter(|d| std::fs::symlink_metadata(d).is_ok_and(|m| m.is_dir()))
+        .filter_map(|d| std::fs::read_dir(d).ok())
+        .flat_map(|d| d.flatten())
+        .filter(|f| f.file_type().is_ok_and(|t| t.is_file()))
+        .map(|f| f.path())
+        .filter(|p| {
+            let name = p.file_name().unwrap_or_default().to_string_lossy();
+            let end = p.extension().unwrap_or_default().to_string_lossy().into_owned();
+            name == "state.json" || NAMES.iter().any(|(n, e)| name.starts_with(n) && e.contains(&end.as_str()))
+        })
+        .collect()
+}
+
+/// How many files the recordings have and how many bytes they take.
+pub fn logs_size(dir: &Path) -> (usize, u64) {
+    let list = logs(dir);
+    (list.len(), list.iter().filter_map(|p| p.metadata().ok()).map(|m| m.len()).sum())
+}
+
+/// Deletes all recordings. The monitor must not run meanwhile.
+pub fn delete_logs(dir: &Path) -> anyhow::Result<()> {
+    let left: Vec<String> = logs(dir).iter().filter_map(|p| std::fs::remove_file(p).err().map(|e| format!("{}: {e}", p.display()))).collect();
+    // Only goes away if nothing else is in it.
+    let _ = std::fs::remove_dir(dir.join("keep"));
+    anyhow::ensure!(left.is_empty(), "Not everything could be deleted. {}", left.join(". "));
+    Ok(())
+}
+
 /// The outcome of a recording in one or two short sentences, if it has one.
 fn result(lines: &[String]) -> Option<String> {
     let line = lines.iter().find_map(|l| l.strip_prefix(crate::frames::STALLED))?;
-    let (who, rest) = line.split_once(" stopped refreshing at ")?;
+    let (who, rest) = line.split_once(" stopped sending its refresh signal at ")?;
     let time = rest.split(['.', ' ']).next()?;
-    Some(format!("The output to {who} stopped at {time} and held up the desktop. Details are on the Monitor page."))
+    Some(format!("The refresh signal of {who} stopped at {time} and held up the desktop. Details are on the Monitor page."))
 }
 
 /// Watches until the session ends or `limit` runs out.
@@ -540,6 +576,9 @@ pub fn run(dir: &Path, limit: Option<Duration>) -> anyhow::Result<()> {
     let mut saves: Vec<Instant> = vec![];
     let mut asked = false;
     let mut heard = false;
+    // The snapshot takes gigabytes, so not for every short hiccup.
+    let mut pictured: Option<Instant> = None;
+    let mut this_one = false;
     let mut told = String::new();
     watch.finish_frames(dir);
     loop {
@@ -573,6 +612,15 @@ pub fn run(dir: &Path, limit: Option<Duration>) -> anyhow::Result<()> {
             watch.sound();
             said.push(Signal::Note(Note::new("Played a sound: this freeze is being recorded")));
         }
+        if frozen && !this_one && reading.draw_age.is_none_or(|a| a >= 12.0) {
+            this_one = true;
+            let picture = pictured.is_none_or(|p| p.elapsed() >= Duration::from_secs(1800));
+            if picture {
+                pictured = Some(Instant::now());
+            }
+            watch.examine(dir, picture);
+        }
+        this_one &= frozen;
         heard = frozen && (heard || reading.draw_age.is_none_or(|a| a >= 6.0));
         for l in &lines {
             if let Line::Frames { lines, .. } = l
@@ -646,7 +694,7 @@ pub fn load(dir: &Path, back: i64) -> History {
         match l {
             Line::Reading(_) => {}
             Line::Note(n) => {
-                if n.text.starts_with(CAME_BACK)
+                if (n.text.starts_with(CAME_BACK) || n.text.starts_with(CHECKED))
                     && let Some(i) = h.incidents.iter_mut().rev().find(|i| i.kind == Kind::Frozen && i.start <= n.time)
                 {
                     i.end.push(n.text.clone());
@@ -739,7 +787,7 @@ impl History {
         let mut out: Vec<String> = out.into_iter().take(12).map(|o| o.1).collect();
         let mut screens: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for line in self.incidents.iter().flat_map(|i| &i.frames).filter_map(|l| l.strip_prefix(crate::frames::STALLED)) {
-            if let Some((who, rest)) = line.split_once(" stopped refreshing at ") {
+            if let Some((who, rest)) = line.split_once(" stopped sending its refresh signal at ").or_else(|| line.split_once(" stopped refreshing at ")) {
                 // Incidents close together show the same moment.
                 screens.entry(who).or_default().insert(rest.split_whitespace().next().unwrap_or_default());
             }
@@ -973,9 +1021,24 @@ mod tests {
     }
 
     #[test]
+    fn deleting_takes_only_the_recordings() {
+        let dir = std::env::temp_dir().join(format!("pcic-logs-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("keep")).unwrap();
+        for f in ["events-2026-12-30.jsonl", "frames-1.etl", "frames-1.txt", "kernel-1.dmp", "keep/frames-0.etl", "state.json", "trial.json", "photo.jpg", "frames-notes.docx"] {
+            std::fs::write(dir.join(f), "12345").unwrap();
+        }
+        assert_eq!(logs_size(&dir), (6, 30));
+        delete_logs(&dir).unwrap();
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        left.sort();
+        assert_eq!(left, ["frames-notes.docx", "photo.jpg", "trial.json"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn the_message_after_a_freeze_is_short() {
-        let line = "The output to screen 0 (Philips, 160 Hz, DisplayPort) stopped refreshing at 15:43:31.414 while a new picture waited for it, and came back at 15:54:14.577. More".to_string();
-        assert_eq!(result(&["Recording".into(), line]).unwrap(), "The output to screen 0 (Philips, 160 Hz, DisplayPort) stopped at 15:43:31 and held up the desktop. Details are on the Monitor page.");
+        let line = "The output to screen 0 (Philips, 160 Hz, DisplayPort) stopped sending its refresh signal at 15:43:31.414 while a new picture waited for it, and came back at 15:54:14.577. More".to_string();
+        assert_eq!(result(&["Recording".into(), line]).unwrap(), "The refresh signal of screen 0 (Philips, 160 Hz, DisplayPort) stopped at 15:43:31 and held up the desktop. Details are on the Monitor page.");
         assert!(result(&["Recording".into()]).is_none());
     }
 

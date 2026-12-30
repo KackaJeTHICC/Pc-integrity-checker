@@ -38,6 +38,8 @@ Windows also keeps the last minute or so of its graphics system in memory for th
 
 It needs nothing from you during a freeze. An icon next to the clock shows that it runs, a sound after about 6 seconds says that a freeze is being recorded, and a message afterwards names the screen that held everything up.
 
+To find out whose fault it is, it records every order from Windows to the graphics driver about the refresh signals, the signals themselves, and power changes. After 12 seconds it asks the card whether each output still runs, saves a snapshot of the Windows kernel (a few gigabytes, only with 25 GB free, stays on the PC), counts the card's interrupts and asks each output for a new refresh signal. **Delete all logs** in the settings removes everything the monitor recorded.
+
 As an experiment that is off at first, the monitor can close the programs on a list one by one during a freeze until the picture is back. That gives a lead, not proof, and closed programs lose what was not saved. **Copy for AI** copies all of it as text.
 
 ## Use

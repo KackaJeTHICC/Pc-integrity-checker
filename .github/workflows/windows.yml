@@ -83,6 +83,11 @@ jobs:
           "Turning off: $off"
           if ($on -ne 0 -or $off -ne 0 -or (Test-Path "$env:ProgramFiles/PC Integrity Checker")) { exit 1 }
           exit 0
+      - name: Take a snapshot of the kernel
+        if: success() || failure()
+        timeout-minutes: 5
+        shell: pwsh
+        run: cargo test --release --lib a_snapshot_can_be_taken -- --ignored --nocapture
       - name: Freeze the desktop and fail a shutdown under the monitor
         if: success() || failure()
         timeout-minutes: 5
@@ -102,7 +107,7 @@ jobs:
           $dir = New-Item -ItemType Directory -Force "$env:LOCALAPPDATA/PC Integrity Checker/monitor"
           '{"on": true, "steps": ["charmap.exe", "notepad.exe"]}' | Set-Content "$dir/trial.json"
           Start-Process charmap; Start-Process notepad
-          $m = Start-Process ./target/release/pc-integrity-checker.exe "--monitor 105" -PassThru
+          $m = Start-Process ./target/release/pc-integrity-checker.exe "--monitor 140" -PassThru
           # Something else in front, because the program in front is never closed.
           Start-Process winver
           Start-Sleep 10
@@ -124,14 +129,14 @@ jobs:
           $log = Get-Content "$env:LOCALAPPDATA/PC Integrity Checker/monitor/events-*.jsonl" | ForEach-Object { ($_ | ConvertFrom-Json) }
           $log | Where-Object incident | ForEach-Object { $i = $_.incident; "$($i.start) $($i.kind): $($i.detail)"; "  waits: $($i.snapshot.waits -join ' | ')"; "  busiest: $($i.snapshot.busiest -join ', ')"; "  closed: $($i.closed -join ', ')"; "  readings before: $($i.before.Count)" }
           $log | Where-Object end | ForEach-Object { "End after $($_.end.seconds) s, closed: $($_.end.closed -join ', ')" }
-          $log | Where-Object note | ForEach-Object { "$($_.note.time) $($_.note.text)" } | Select-Object -Last 20
+          $log | Where-Object note | ForEach-Object { "$($_.note.time) $($_.note.text)" } | Select-Object -Last 45
           $log | Where-Object frames | ForEach-Object { "--- Saved $($_.frames.time)"; $_.frames.lines }
           Get-ChildItem $dir | Format-Table Name, Length
           $kinds = @($log | Where-Object incident | ForEach-Object { $_.incident.kind })
           if ($kinds -notcontains "frozen" -or $kinds -notcontains "failedshutdown") { "Something was missed: $kinds"; exit 1 }
           if (-not ($log | Where-Object { $_.frames.lines -match 'Recording of the graphics system' })) { "No recording of the graphics system"; exit 1 }
           if (-not ($log | Where-Object { $_.frames.lines -match 'dwm.exe, SCHEDULE_PRESENT.*(paused|stopped)' })) { "The recording does not show that dwm.exe paused"; exit 1 }
-          foreach ($want in "Played a sound", "came back after closing notepad", "Just before: .*notepad") {
+          foreach ($want in "Played a sound", "Checked during the freeze: interrupts in", "Checked during the freeze: .*snapshot", "came back after closing notepad", "Just before: .*notepad") {
             if (-not ($log | Where-Object { $_.note.text -match $want })) { "No note says: $want"; exit 1 }
           }
           exit 0

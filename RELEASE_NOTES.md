@@ -4,14 +4,15 @@ If the monitor is on, starting this version updates it.
 
 ## New
 
-- **You can tell that the monitor works.** It has an icon next to the clock. During a freeze you hear a sound after about 6 seconds, which means it is being recorded. Afterwards a message names the screen that held everything up. You never have to open the app during a freeze.
-- The experiment that closes programs during a freeze now tries AMD's `AMDRSSrcExt.exe` first and alone. It is still off unless you tick it.
+- **The monitor looks for the exact step that fails in a freeze.** It records every order from Windows to the graphics driver to turn a screen's refresh signal on or off, and through which drivers the order came. It also records the raw signals, what each waiting picture waits for, and power changes. The incident then says "Where it broke": Windows, or the driver and card.
+- After 12 seconds of a freeze it asks the card whether each output still runs, saves a snapshot of the Windows kernel, counts the card's interrupts, and asks each output for a new refresh signal. That last request can end the freeze.
+- **Delete all logs** in the settings and its size. It asks once before it deletes.
 
-## Fixed
+## Good to know
 
-- A stalled screen was not named if it had been quiet for a moment before the freeze.
-- A recording that a shutdown attempt cut off is now looked at when the monitor starts again.
+- The kernel snapshot takes a few gigabytes and can hold private data from memory. The app never sends it anywhere. The last two are kept, and only if 25 GB are free.
+- The recordings now use about 96 MB of RAM instead of 48 MB.
 
 ## Not proven yet
 
-The tests stop the desktop of a virtual machine on purpose. Naming a screen is built on two real recordings from one PC.
+None of the new questions was tried in a real freeze or on a real AMD card so far. The app can't look inside AMD's driver, so it may not tell a driver fault from a fault of the card.

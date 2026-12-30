@@ -75,6 +75,9 @@ struct App {
     shown_check: Option<&'static str>,
 }
 
+/// Installed, running, records, and their files and bytes.
+type Seen = (bool, bool, monitor::History, (usize, u64));
+
 /// State of the monitor page.
 #[derive(Default)]
 struct Watching {
@@ -83,13 +86,17 @@ struct Watching {
     history: monitor::History,
     looked: Option<Instant>,
     /// Reads the state and the records, away from the window.
-    reader: Option<std::thread::JoinHandle<(bool, bool, monitor::History)>>,
+    reader: Option<std::thread::JoinHandle<Seen>>,
     copied: bool,
     error: Option<String>,
     /// The test at a freeze, and its steps as text.
     trial: Option<(monitor::Trial, String)>,
     /// Turning it on or off takes seconds, so that runs on the side.
     job: Option<std::thread::JoinHandle<anyhow::Result<()>>>,
+    /// Files and bytes of the recordings.
+    size: (usize, u64),
+    /// Asked to delete them, not confirmed yet.
+    sure: bool,
 }
 
 impl Watching {
@@ -102,12 +109,40 @@ impl Watching {
         }
         if self.job.is_none() && self.looked.is_none_or(|l| l.elapsed() > Duration::from_secs(10)) {
             self.looked = Some(Instant::now());
-            self.reader = Some(std::thread::spawn(|| (platform::monitor_installed(), monitor::alive(&monitor::dir()), monitor::load(&monitor::dir(), 30))));
+            self.reader = Some(std::thread::spawn(|| (platform::monitor_installed(), monitor::alive(&monitor::dir()), monitor::load(&monitor::dir(), 30), monitor::logs_size(&monitor::dir()))));
         }
         if self.reader.as_ref().is_some_and(|r| r.is_finished())
             && let Some(Ok(r)) = self.reader.take().map(|r| r.join())
         {
-            (self.installed, self.alive, self.history) = r;
+            (self.installed, self.alive, self.history, self.size) = r;
+        }
+    }
+
+    /// The button that deletes all recordings.
+    fn delete_row(&mut self, ui: &mut Ui) {
+        ui.horizontal(|ui| {
+            let size = format!("{} ({})", util::plural(self.size.0, "file", "files"), util::bytes(self.size.1));
+            if self.job.is_some() {
+                ui.label("Working...");
+            } else if !self.sure {
+                if ui.add_enabled(self.size.0 > 0, Button::new("Delete all logs")).clicked() {
+                    self.sure = true;
+                }
+                dim(ui, if self.size.0 > 0 { format!("Everything the monitor recorded: {size}") } else { "The monitor has no logs".into() });
+            } else {
+                ui.label(format!("Delete {size}, with the recordings of every freeze so far? This can't be undone."));
+                if ui.button("Delete").clicked() {
+                    self.sure = false;
+                    self.error = None;
+                    self.job = Some(std::thread::spawn(platform::delete_logs));
+                }
+                if ui.button("Keep").clicked() {
+                    self.sure = false;
+                }
+            }
+        });
+        if let Some(e) = &self.error {
+            ui.label(RichText::new(e).color(color(ui, Status::Fail)));
         }
     }
 }
@@ -384,6 +419,9 @@ impl App {
                 ui.add(egui::DragValue::new(&mut o.surface_percent).range(1..=100).suffix(" %"));
                 ui.end_row();
             });
+            ui.separator();
+            self.watching.refresh();
+            self.watching.delete_row(ui);
         });
         ui.add_space(6.0);
         card(ui, |ui| {
@@ -550,6 +588,8 @@ impl App {
                 ui.label(RichText::new(e).color(color(ui, Status::Fail)));
             }
             ui.label(format!("Once it is on, you never have to open this app during a freeze. You hear a sound after about 6 seconds, which means it is being recorded. Then do what you always do, such as the power button. No sound? Press {}. The result shows up next to the clock afterwards.", monitor::HOTKEY));
+            ui.label("After 12 seconds of a freeze it also asks the card whether each output still runs, saves a snapshot of the Windows kernel, and asks each output for a new refresh signal. That last request is what games do all the time, and it may end the freeze.");
+            dim(ui, "The snapshot takes a few gigabytes and can hold private data from memory. The app never sends it anywhere. The last two are kept, and only if 25 GB are free. 'Delete all logs' in the settings removes them.");
             dim(ui, "It puts a copy of this app into the Programs folder and a task into the task scheduler. Turning it off removes both. It records program names, not what you type or see. Records stay on this PC for 30 days.");
         });
         ui.add_space(8.0);

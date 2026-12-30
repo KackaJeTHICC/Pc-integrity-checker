@@ -2,8 +2,10 @@
 
 mod checks;
 mod disk;
+mod dump;
 mod net;
 mod pnp;
+mod probe;
 mod query;
 mod trace;
 mod usb;

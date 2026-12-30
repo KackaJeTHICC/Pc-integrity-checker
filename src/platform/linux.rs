@@ -60,6 +60,7 @@ impl Watch {
     pub fn save_frames(&self, _dir: &Path) {}
     pub fn finish_frames(&self, _dir: &Path) {}
     pub fn sound(&self) {}
+    pub fn examine(&self, _dir: &Path, _picture: bool) {}
     pub fn tell(&self, _title: &str, _text: &str) {}
     pub fn snapshot(&self, _full: bool) -> crate::monitor::Snapshot {
         Default::default()
@@ -92,6 +93,10 @@ pub fn monitor_outdated() -> bool {
 
 pub fn monitor_install() -> anyhow::Result<()> {
     anyhow::bail!("Monitoring is not available on this system yet.")
+}
+
+pub fn delete_logs() -> anyhow::Result<()> {
+    crate::monitor::delete_logs(&crate::monitor::dir())
 }
 
 pub fn monitor_remove() -> anyhow::Result<()> {
