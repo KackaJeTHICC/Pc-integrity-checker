@@ -16,7 +16,3 @@ If the monitor is on, starting this version updates it.
 
 - The kernel snapshot takes a few gigabytes and can hold private data from memory. The app never sends it anywhere. The last two are kept, and only if 25 GB are free.
 - The recordings now use about 96 MB of RAM instead of 48 MB.
-
-## Not proven yet
-
-None of the new questions was tried in a real freeze or on a real AMD card so far. The app can't look inside AMD's driver, so it may not tell a driver fault from a fault of the card.
