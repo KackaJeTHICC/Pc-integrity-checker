@@ -372,7 +372,7 @@ impl Judge {
         if marked {
             let detail = match (&self.frozen, r.draw_age) {
                 (Some(_), _) => "You marked a freeze while Windows was not drawing the desktop",
-                (None, Some(_)) => "You marked a freeze, but Windows was still drawing the desktop. So the picture gets lost after that, in the graphics driver, the card or an overlay",
+                (None, Some(_)) => "Saved by hotkey. No freeze found: Windows was drawing the desktop. If the picture did stand still, it got lost after that, in the graphics driver, the card or an overlay",
                 (None, None) => "You marked a freeze",
             };
             out.push(Line::Incident(Box::new(self.incident(now, Kind::Marked, detail.into(), look(true)))));

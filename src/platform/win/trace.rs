@@ -37,8 +37,9 @@ const DESKTOP: GUID = GUID::from_u128(0x9e9bba3c_2e38_40cb_99f4_9e8281425164);
 const WANTED: [&str; 12] = [
     "Present", "Flip", "FlipMultiPlaneOverlay", "MMIOFlip", "MMIOFlipMultiPlaneOverlay", "IndependentFlip", "VSyncDPC", "VSyncDPCMultiPlane", "HSyncDPCMultiPlane", "PresentHistory", "PresentHistoryDetailed", "QueuePacket",
 ];
-const SIGNAL_EVENTS: [&str; 9] = [
-    "VSyncInterrupt", "SetInterruptTargetPresentId", "PendingFlipsForThisEntry", "VSyncWaiterChange", "MmIoFlipRetry", "MmIoFlipResubmit", "SelectPresentAtFlip", "ReprogramVSyncSuppressionForPresent", "VSyncTimeStatistics",
+/// Not VSyncWaiterChange, which comes 700 times a second and pushes out the rest.
+const SIGNAL_EVENTS: [&str; 8] = [
+    "VSyncInterrupt", "SetInterruptTargetPresentId", "PendingFlipsForThisEntry", "MmIoFlipRetry", "MmIoFlipResubmit", "SelectPresentAtFlip", "ReprogramVSyncSuppressionForPresent", "VSyncTimeStatistics",
 ];
 const ORDER_EVENTS: [&str; 10] = [
     "ControlInterrupt", "Cancel", "ResumeSchedulerForVidPnSource", "SetTimingsFromVidPn", "MonitorPowerState", "TdrPayloadVSync", "SetVidPnSourceVisibility", "DdiSetPowerState", "DdiQueryChildStatus", "ChildStatus",
@@ -397,7 +398,7 @@ struct Reader {
     /// Spans whose events are kept with all their fields.
     spans: Vec<(i64, i64)>,
     modules: Vec<(u64, String)>,
-    rows: Vec<Row>,
+    rows: std::collections::VecDeque<Row>,
 }
 
 /// One event in full.
@@ -411,7 +412,8 @@ struct Row {
     fields: String,
     stack: Vec<String>,
 }
-const MOST_ROWS: usize = 20_000;
+/// The newest ones stay.
+const MOST_ROWS: usize = 60_000;
 
 /// These carry the number of their screen.
 fn driver_event(name: &str) -> bool {
@@ -449,7 +451,7 @@ unsafe extern "system" fn each(event: *mut EVENT_RECORD) {
     reader.last = reader.last.max(time);
     // These come from interrupts, where the running program is chance.
     let driver = driver_event(&name);
-    if reader.rows.len() < MOST_ROWS && reader.spans.iter().any(|s| (s.0..=s.1).contains(&time)) {
+    if reader.spans.iter().any(|s| (s.0..=s.1).contains(&time)) {
         let source = property(event, unsafe { w!("VidPnSourceId").as_wide_with_end() });
         let target = property(event, unsafe { w!("VidPnTargetId").as_wide_with_end() });
         // Windows' names for the values: 0 is on, the others are kinds of off.
@@ -457,7 +459,10 @@ unsafe extern "system" fn each(event: *mut EVENT_RECORD) {
         let on = name.contains("ControlInterrupt").then(|| states.into_iter().find_map(|s| property(event, s))).flatten().map(|v| v == 0);
         let screen = source.or_else(|| target.and_then(|t| list().into_iter().find(|s| s.target == t).map(|s| s.source)));
         let row = Row { time, name: name.clone(), screen, on, program: e.EventHeader.ProcessId, fields: fields(event), stack: stack(e, &reader.modules) };
-        reader.rows.push(row);
+        if reader.rows.len() >= MOST_ROWS {
+            reader.rows.pop_front();
+        }
+        reader.rows.push_back(row);
     }
     let key = if driver { (0, screen.and_then(|f| property(event, f)), name) } else { (e.EventHeader.ProcessId, None, name) };
     reader.streams.entry(key).or_default().push(time);
@@ -521,6 +526,8 @@ pub fn interrupts(dir: &Path, what: impl FnOnce()) -> anyhow::Result<String> {
     let r = unsafe { StartTraceW(&mut session, INTERRUPTS.name, &mut p.head) };
     let begin = std::time::Instant::now();
     what();
+    // An answer can come within milliseconds, which is too short to count.
+    std::thread::sleep(std::time::Duration::from_secs(2).saturating_sub(begin.elapsed()));
     anyhow::ensure!(r.is_ok(), "Windows error {}", r.0);
     let seconds = begin.elapsed().as_secs_f64();
     control(&INTERRUPTS, EVENT_TRACE_CONTROL_STOP, None)?;
@@ -545,6 +552,14 @@ pub fn interrupts(dir: &Path, what: impl FnOnce()) -> anyhow::Result<String> {
 /// The number in the name of a driver stream.
 fn number(who: &str) -> Option<u32> {
     who.split("screen ").nth(1)?.split(' ').next()?.parse().ok()
+}
+
+/// The drivers an order came through, without the kernel's own bookkeeping.
+fn way(stack: &[String]) -> String {
+    let mut names: Vec<&str> = stack.iter().filter_map(|s| s.split('+').next()).filter(|n| !n.eq_ignore_ascii_case("ntoskrnl.exe")).collect();
+    names.dedup();
+    names.truncate(4);
+    if names.is_empty() { "way not known".into() } else { format!("through {}", names.join(" < ")) }
 }
 
 /// Goes from the stalled screens to the order or signal that was missing.
@@ -572,16 +587,22 @@ fn explain(dir: &Path, stamp: &str, first: i64, length: f64, found: &[Stall], pr
     let mut rows: Vec<&Row> = [&orders, &signals].into_iter().flatten().flat_map(|r| &r.rows).collect();
     rows.sort_by_key(|r| r.time);
     let file = dir.join(format!("{}-{stamp}.txt", FRAMES.file));
+    // The moments that matter, or the last two minutes if nothing stalled.
+    let spans: Vec<(f64, f64)> = if found.is_empty() { vec![(length - 120.0, f64::MAX)] } else { found.iter().flat_map(|s| [(s.from - 5.0, s.asked + 5.0), (s.to.unwrap_or(length) - 5.0, s.to.unwrap_or(length) + 2.0)]).collect() };
+    rows.retain(|r| spans.iter().any(|s| (s.0..=s.1).contains(&seconds(r.time))));
     let _ = std::fs::write(&file, rows.iter().map(|r| show(r) + "\r\n").collect::<String>());
+    // Back to before the last refresh signal, with orders in it at all.
+    let reaches = |from: f64| orders.as_ref().is_ok_and(|r| r.first != 0 && seconds(r.first) < from - 1.0);
     for s in found {
+        let complete = reaches(s.from);
         let screen = number(&s.who);
         let orders_here: Vec<&Row> = orders.iter().flat_map(|r| &r.rows).filter(|r| r.screen.is_some() && r.screen == screen).collect();
-        let switches: Vec<Switch> = orders_here.iter().filter_map(|r| Some(Switch { time: seconds(r.time), on: r.on?, by: format!("{}, {}", who(r.program), r.stack.first().map_or("way not known", |s| s.as_str())) })).collect();
+        let switches: Vec<Switch> = orders_here.iter().filter_map(|r| Some(Switch { time: seconds(r.time), on: r.on?, by: format!("{}, {}", who(r.program), way(&r.stack)) })).collect();
         // By target number here, because the raw signal comes from the output.
         let targets: Vec<u32> = list().into_iter().filter(|l| Some(l.source) == screen).map(|l| l.target).collect();
         let raw: Vec<f64> = signals.iter().flat_map(|r| &r.streams).filter(|((_, t, name), _)| name.starts_with("VSyncInterrupt") && t.is_some_and(|t| targets.contains(&t))).flat_map(|(_, times)| times.iter().map(|t| seconds(*t))).collect();
         let moment = |t: f64| clock(back(t));
-        out.push(cause(s, length, &switches, &raw, &moment));
+        out.push(cause(s, length, &switches, complete, &raw, &moment));
         let near = |r: &&&Row| {
             let t = seconds(r.time);
             (s.from - 0.5..s.asked + 1.0).contains(&t) || s.to.is_some_and(|e| (e - 0.5..e + 0.1).contains(&t))

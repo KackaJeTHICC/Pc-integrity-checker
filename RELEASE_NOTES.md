@@ -2,17 +2,14 @@ For Windows 11 (64-bit). **Download `pc-integrity-checker.exe`, start it and all
 
 If the monitor is on, starting this version updates it.
 
-## New
-
-- **The monitor looks for the exact step that fails in a freeze.** It records every order from Windows to the graphics driver to turn a screen's refresh signal on or off, and through which drivers the order came. It also records the raw signals, what each waiting picture waits for, and power changes. The incident then says "Where it broke": Windows, or the driver and card.
-- After 7 seconds of a freeze it asks the card whether each output still runs, saves a snapshot of the Windows kernel, counts the card's interrupts, and asks each output for a new refresh signal. That last request can end the freeze.
-- **Delete all logs** in the settings and its size. It asks once before it deletes.
-
 ## Fixed
 
-- **Copy for AI** and **Copy report for AI** never reached the clipboard. The text stayed inside the app.
+- The readable log of a recording (`frames-*.txt`) kept the oldest entries and left out the newest. It now shows the seconds around the stall, or the last two minutes if nothing stalled.
+- A step of the desktop was reported as stuck although only its end was missing in the recording.
+- A screen whose refresh signal always stays on gets no orders from Windows. If its signal stops, the monitor now says so instead of calling it unclear.
+- "Where it broke" names the drivers an order came through.
 
-## Good to know
+## Better
 
-- The kernel snapshot takes a few gigabytes and can hold private data from memory. The app never sends it anywhere. The last two are kept, and only if 25 GB are free.
-- The recordings now use about 96 MB of RAM instead of 48 MB.
+- The history of refresh signals reaches back several times further.
+- The card's interrupts are counted for at least 2 seconds during a freeze.

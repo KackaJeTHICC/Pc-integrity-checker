@@ -35,9 +35,13 @@ fn rhythm(times: &[f64], length: f64) -> Option<(f64, f64, f64)> {
 /// The step that took longest from its start to its end, if that is a pause. A
 /// step that never ended counts until the end of the recording.
 fn stuck(starts: &[f64], stops: &[f64], length: f64) -> Option<(f64, f64, bool)> {
-    let steps = starts.iter().map(|s| {
+    let steps = starts.iter().enumerate().filter_map(|(n, s)| {
         let stop = stops.get(stops.partition_point(|e| e < s));
-        (stop.unwrap_or(&length) - s, *s, stop.is_some())
+        let time = stop.unwrap_or(&length) - s;
+        // The step began again in between, so only its end is missing in the
+        // recording. Starts of the same moment belong together.
+        let again = starts.get(n + 1).is_some_and(|next| *next > s + 0.5 && *next < s + time - 0.5);
+        (!again).then_some((time, *s, stop.is_some()))
     });
     steps.max_by(|a, b| a.0.total_cmp(&b.0)).filter(|s| s.0 >= PAUSE)
 }
@@ -69,7 +73,8 @@ pub const BROKE: &str = "Where it broke: ";
 
 /// Whose part was missing during a stall: Windows' order or the driver's signal.
 /// `raw` are the signals as they came from the driver.
-pub fn cause(s: &Stall, length: f64, switches: &[Switch], raw: &[f64], clock: &dyn Fn(f64) -> String) -> String {
+/// `complete` says that the recording of the orders reaches back far enough.
+pub fn cause(s: &Stall, length: f64, switches: &[Switch], complete: bool, raw: &[f64], clock: &dyn Fn(f64) -> String) -> String {
     let end = s.to.unwrap_or(length);
     let last = switches.iter().filter(|w| w.time < end - 0.05).max_by(|a, b| a.time.total_cmp(&b.time));
     let arrived = raw.iter().filter(|t| (s.from + 0.005..end - 0.05).contains(*t)).count();
@@ -83,6 +88,8 @@ pub fn cause(s: &Stall, length: f64, switches: &[Switch], raw: &[f64], clock: &d
             Some(_) if !heard => "Windows had the refresh signal turned on, but the raw signals of this screen are not in the recording, so it stays open whether they came".into(),
             Some(w) if w.time > s.from => format!("Windows turned the refresh signal of this screen on at {} (by {}), but none came. That points to the graphics driver or the card", clock(w.time), w.by),
             Some(w) => format!("Windows had left the refresh signal of this screen on since {}, but it stopped coming. That points to the graphics driver or the card", clock(w.time)),
+            // A screen where something always waits for the signal gets no orders.
+            None if complete && heard => "Windows gave no order to turn the refresh signal of this screen off, but it stopped coming. That points to the graphics driver or the card".into(),
             None => "the recording holds no order about the refresh signal of this screen before it came back, so it stays open who stopped it".into(),
         }
     };
@@ -199,6 +206,8 @@ mod tests {
         assert!(text[3].starts_with("game.exe, Present: about 100 a second, never paused"), "{text:#?}");
         let list = [s("dwm.exe", "SCHEDULE_PRESENT Start", every(0.1, &|t| t < 20.05)), s("dwm.exe", "SCHEDULE_PRESENT Stop", every(0.1, &|t| t < 19.95))];
         assert!(describe(&list, Local::now(), 60.0)[1].contains("stuck inside the step SCHEDULE_PRESENT") && describe(&list, Local::now(), 60.0)[1].contains("had not finished 40.0 s later"));
+        // The end of one step got lost, and the step began again later.
+        assert_eq!(stuck(&[10.0, 72.0, 98.0, 99.0], &[9.0, 98.6, 99.1], 100.0), None);
         // The first real freeze this caught, in short.
         let list = [
             s("dwm.exe", "SCHEDULE_PRESENT Start", every(0.01, &|t| t < 20.025)),
@@ -235,13 +244,15 @@ mod tests {
         let stall = Stall { who: "Graphics driver, screen 0".into(), from: 20.0, asked: 24.0, to: Some(40.0) };
         let w = |time, on| Switch { time, on, by: "dwm.exe".into() };
         let raw: Vec<f64> = (0..1000).map(|n| 10.0 + n as f64 * 0.01).chain([40.0]).collect();
-        let say = |s: &[Switch], raw: &[f64]| cause(&stall, 60.0, s, raw, &clock);
+        let say = |s: &[Switch], raw: &[f64]| cause(&stall, 60.0, s, !s.is_empty(), raw, &clock);
         assert!(say(&[w(5.0, true), w(20.1, false), w(39.99, true)], &raw).contains("points to Windows, not"));
         assert!(say(&[w(5.0, true), w(20.1, false), w(39.99, true)], &raw).contains("turned the signal on at 40.0"));
         assert!(say(&[w(20.1, false), w(24.0, true)], &raw).contains("on at 24.0 (by dwm.exe), but none came. That points to the graphics driver"));
         assert!(say(&[w(5.0, true)], &raw).contains("left the refresh signal of this screen on since 5.0"));
         assert!(say(&[w(5.0, true)], &[]).contains("stays open"));
         assert!(say(&[], &raw).contains("stays open who"));
+        assert!(cause(&stall, 60.0, &[], true, &raw, &clock).contains("gave no order to turn"));
+        assert!(cause(&stall, 60.0, &[], true, &[], &clock).contains("stays open who"));
         let through: Vec<f64> = (0..3000).map(|n| 10.0 + n as f64 * 0.01).collect();
         assert!(say(&[w(5.0, true)], &through).contains("did not act on them"));
     }
