@@ -56,9 +56,14 @@ fn stalled(streams: &[Stream], jams: &[(f64, f64)], length: f64) -> Vec<(String,
             if to.unwrap_or(length) - from < PAUSE {
                 continue;
             }
-            let waiting = streams.iter().filter(|f| f.who == sync.who && f.what.contains("Flip")).any(|f| f.times.iter().any(|t| (from - 0.02..from + 1.0).contains(t)));
-            let jammed = jams.iter().any(|j| (from - 0.5..from + 1.0).contains(&j.0));
-            if waiting && jammed && !out.iter().any(|o| o.0 == sync.who) {
+            let end = to.unwrap_or(length);
+            // The signal may have been off for a while, as it is when nothing
+            // changes. What matters is the picture that did not wake it.
+            let held = jams.iter().filter(|j| (from - 0.5..end).contains(&j.0) && j.0 + j.1 > end - 1.0).any(|j| {
+                let asked = from - 0.02..(j.0 + 1.0).min(end - 0.5);
+                streams.iter().filter(|f| f.who == sync.who && f.what.contains("Flip")).any(|f| f.times.iter().any(|t| asked.contains(t)))
+            });
+            if held && !out.iter().any(|o| o.0 == sync.who) {
                 out.push((sync.who.clone(), from, to));
             }
         }
@@ -150,6 +155,19 @@ mod tests {
         ];
         let text = describe(&list, Local::now(), 60.0);
         assert!(text[1].starts_with("The output to screen 1 stopped refreshing at") && text[1].contains("had not come back"), "{text:#?}");
+        assert_eq!(text.iter().filter(|l| l.starts_with(STALLED)).count(), 1, "{text:#?}");
+        // The second one: that screen had been quiet for four seconds already,
+        // and it all went on after a while.
+        let list = [
+            s("dwm.exe", "SCHEDULE_PRESENT Start", every(0.01, &|t| !(24.005..=40.0).contains(&t))),
+            s("dwm.exe", "SCHEDULE_PRESENT Stop", every(0.01, &|t| !(23.995..=40.0).contains(&t))),
+            s("Graphics driver, screen 0", "VSyncDPCMultiPlane", every(0.006, &|t| !(20.0..=40.0).contains(&t))),
+            s("Graphics driver, screen 0", "MMIOFlipMultiPlaneOverlay", every(0.012, &|t| t < 19.9 || (23.99..24.01).contains(&t) || t > 40.01)),
+            s("Graphics driver, screen 1", "VSyncDPCMultiPlane", every(0.007, &|t| !(23.0..=40.0).contains(&t))),
+            s("Graphics driver, screen 1", "MMIOFlipMultiPlaneOverlay", every(0.013, &|t| !(22.0..=40.01).contains(&t))),
+        ];
+        let text = describe(&list, Local::now(), 60.0);
+        assert!(text[1].starts_with("The output to screen 0 stopped refreshing at") && text[1].contains("came back at"), "{text:#?}");
         assert_eq!(text.iter().filter(|l| l.starts_with(STALLED)).count(), 1, "{text:#?}");
         assert!(describe(&[], Local::now(), 60.0)[1].starts_with("Nothing came from dwm.exe"));
     }

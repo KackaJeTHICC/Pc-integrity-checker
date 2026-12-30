@@ -181,7 +181,7 @@ pub struct Trial {
 
 impl Default for Trial {
     fn default() -> Self {
-        let steps = ["RadeonSoftware.exe + AMDRSServ.exe", "wallpaper64.exe + wallpaper32.exe", "windhawk.exe", "EarTrumpet.exe", "lghub.exe", "Discord.exe", "steamwebhelper.exe", "brave.exe"];
+        let steps = ["AMDRSSrcExt.exe", "RadeonSoftware.exe + AMDRSServ.exe", "wallpaper64.exe + wallpaper32.exe", "windhawk.exe", "EarTrumpet.exe", "lghub.exe", "Discord.exe", "steamwebhelper.exe", "brave.exe"];
         Trial { on: false, steps: steps.map(String::from).into() }
     }
 }
@@ -507,6 +507,14 @@ fn days(dir: &Path, kind: &str) -> Vec<(NaiveDate, PathBuf)> {
     list
 }
 
+/// The outcome of a recording in one or two short sentences, if it has one.
+fn result(lines: &[String]) -> Option<String> {
+    let line = lines.iter().find_map(|l| l.strip_prefix(crate::frames::STALLED))?;
+    let (who, rest) = line.split_once(" stopped refreshing at ")?;
+    let time = rest.split(['.', ' ']).next()?;
+    Some(format!("The output to {who} stopped at {time} and held up the desktop. Details are on the Monitor page."))
+}
+
 /// Watches until the session ends or `limit` runs out.
 pub fn run(dir: &Path, limit: Option<Duration>) -> anyhow::Result<()> {
     std::fs::create_dir_all(dir)?;
@@ -531,6 +539,9 @@ pub fn run(dir: &Path, limit: Option<Duration>) -> anyhow::Result<()> {
     let mut said = vec![];
     let mut saves: Vec<Instant> = vec![];
     let mut asked = false;
+    let mut heard = false;
+    let mut told = String::new();
+    watch.finish_frames(dir);
     loop {
         let mut signals = std::mem::take(&mut said);
         signals.extend(watch.signals());
@@ -555,6 +566,21 @@ pub fn run(dir: &Path, limit: Option<Duration>) -> anyhow::Result<()> {
         if saves.iter().any(|s| *s <= Instant::now()) {
             saves.retain(|s| *s > Instant::now());
             watch.save_frames(dir);
+        }
+        // Nothing to see during a freeze, so say by sound that it is caught.
+        let frozen = judge.frozen.is_some();
+        if frozen && !heard && reading.draw_age.is_none_or(|a| a >= 6.0) {
+            watch.sound();
+            said.push(Signal::Note(Note::new("Played a sound: this freeze is being recorded")));
+        }
+        heard = frozen && (heard || reading.draw_age.is_none_or(|a| a >= 6.0));
+        for l in &lines {
+            if let Line::Frames { lines, .. } = l
+                && let Some(text) = result(lines).filter(|t| !frozen && *t != told)
+            {
+                watch.tell("Freeze recorded", &text);
+                told = text;
+            }
         }
         let trial = if reading.draw_age.is_some_and(|a| a >= FROZEN) { Trial::load(dir) } else { Trial::default() };
         // After the records are safe.
@@ -944,6 +970,13 @@ mod tests {
         let ends = |l: Vec<Line>| l.iter().any(|l| matches!(l, Line::End { .. }));
         assert!(!ends(j.step(Reading { draw_age: None, ..reading(5) }, vec![], &look)));
         assert!(ends(j.step(reading(6), vec![], &look)));
+    }
+
+    #[test]
+    fn the_message_after_a_freeze_is_short() {
+        let line = "The output to screen 0 (Philips, 160 Hz, DisplayPort) stopped refreshing at 15:43:31.414 while a new picture waited for it, and came back at 15:54:14.577. More".to_string();
+        assert_eq!(result(&["Recording".into(), line]).unwrap(), "The output to screen 0 (Philips, 160 Hz, DisplayPort) stopped at 15:43:31 and held up the desktop. Details are on the Monitor page.");
+        assert!(result(&["Recording".into()]).is_none());
     }
 
     #[test]

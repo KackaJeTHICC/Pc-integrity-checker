@@ -14,13 +14,14 @@ use chrono::Local;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Security::*;
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken, SetProcessShutdownParameters};
+use windows::Win32::UI::Shell::{NIF_ICON, NIF_INFO, NIF_TIP, NIIF_INFO, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFY_ICON_MESSAGE, NOTIFYICONDATAW, Shell_NotifyIconW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, HSTRING, PCWSTR, PWSTR, w};
 
@@ -224,9 +225,40 @@ unsafe extern "system" fn window(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM)
             }
             _ => {}
         },
+        m if m != 0 && m == TASKBAR.load(Ordering::Relaxed) => icon(NIM_ADD, None),
         _ => return unsafe { DefWindowProcW(hwnd, message, w, l) },
     }
     LRESULT(1)
+}
+
+/// Number of the message a new taskbar sends.
+static TASKBAR: AtomicU32 = AtomicU32::new(0);
+/// The hidden window, for the icon next to the clock.
+static HIDDEN: AtomicIsize = AtomicIsize::new(0);
+
+fn icon(what: NOTIFY_ICON_MESSAGE, message: Option<(&str, &str)>) {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    let hwnd = HWND(HIDDEN.load(Ordering::Relaxed) as *mut _);
+    if hwnd.is_invalid() {
+        return;
+    }
+    fn put(to: &mut [u16], text: &str) {
+        let last = to.len() - 1;
+        to[..last].iter_mut().zip(text.encode_utf16()).for_each(|(t, c)| *t = c);
+    }
+    let mut d = NOTIFYICONDATAW { cbSize: size_of::<NOTIFYICONDATAW>() as u32, hWnd: hwnd, uID: 1, uFlags: NIF_ICON | NIF_TIP, ..Default::default() };
+    put(&mut d.szTip, "PC Integrity Checker monitor is recording");
+    if let Some((title, text)) = message {
+        d.uFlags |= NIF_INFO;
+        d.dwInfoFlags = NIIF_INFO;
+        put(&mut d.szInfoTitle, title);
+        put(&mut d.szInfo, text);
+    }
+    unsafe {
+        // The app's own icon has number 1.
+        d.hIcon = GetModuleHandleW(None).ok().and_then(|m| LoadIconW(Some(m.into()), PCWSTR(std::ptr::without_provenance(1))).ok()).unwrap_or_default();
+        let _ = Shell_NotifyIconW(what, &d);
+    }
 }
 
 fn window_thread() {
@@ -241,6 +273,12 @@ fn window_thread() {
         // broadcasts.
         let made = CreateWindowExW(WINDOW_EX_STYLE(0), class.lpszClassName, w!("PC Integrity Checker monitor"), WS_OVERLAPPED, 0, 0, 0, 0, None, None, None, None);
         let Ok(hwnd) = made else { return };
+        HIDDEN.store(hwnd.0 as isize, Ordering::Relaxed);
+        // The taskbar says when it is new, also to programs with more rights.
+        let taskbar = RegisterWindowMessageW(w!("TaskbarCreated"));
+        let _ = ChangeWindowMessageFilterEx(hwnd, taskbar, MSGFLT_ALLOW, None);
+        TASKBAR.store(taskbar, Ordering::Relaxed);
+        icon(NIM_ADD, None);
         let _ = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION);
         let _ = RegisterPowerSettingNotification(HANDLE(hwnd.0), &GUID_CONSOLE_DISPLAY_STATE, DEVICE_NOTIFY_WINDOW_HANDLE);
         if RegisterHotKey(Some(hwnd), 1, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_F9.0 as u32).is_err() {
@@ -470,6 +508,29 @@ impl Watch {
         self.signals.try_iter().collect()
     }
 
+    /// Looks at recordings that a shutdown cut off.
+    pub fn finish_frames(&self, dir: &Path) {
+        let dir = dir.to_path_buf();
+        std::thread::spawn(move || {
+            let _one = lock(&SAVING);
+            trace::learn_screens();
+            let names = programs().into_iter().map(|p| (p.pid, p.name)).collect();
+            for (time, lines) in trace::leftovers(&dir, &names) {
+                send(Signal::Frames { time, lines });
+            }
+        });
+    }
+
+    /// Tells the person by ear, because a frozen picture can't.
+    pub fn sound(&self) {
+        let _ = unsafe { windows::Win32::System::Diagnostics::Debug::MessageBeep(MB_ICONASTERISK) };
+    }
+
+    /// Shows a message next to the clock.
+    pub fn tell(&self, title: &str, text: &str) {
+        icon(NIM_MODIFY, Some((title, text)));
+    }
+
     /// Writes the last minutes of the graphics system to a file. The answer comes
     /// as a signal.
     pub fn save_frames(&self, dir: &Path) {
@@ -553,6 +614,7 @@ impl Watch {
 
 impl Drop for Watch {
     fn drop(&mut self) {
+        icon(NIM_DELETE, None);
         trace::stop();
     }
 }
