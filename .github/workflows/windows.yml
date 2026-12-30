@@ -132,6 +132,9 @@ jobs:
           $log | Where-Object note | ForEach-Object { "$($_.note.time) $($_.note.text)" } | Select-Object -Last 45
           $log | Where-Object frames | ForEach-Object { "--- Saved $($_.frames.time)"; $_.frames.lines }
           Get-ChildItem $dir | Format-Table Name, Length
+          Get-ChildItem $dir -Filter frames-*.txt | Select-Object -Last 1 | ForEach-Object { Get-Content $_ -TotalCount 25 }
+          if ($log | Where-Object { $_.note.text -match "can't be recorded" }) { "A recording did not start"; exit 1 }
+          if (-not (Get-ChildItem $dir -Filter orders-*.etl) -or -not (Get-ChildItem $dir -Filter signals-*.etl)) { "Orders or signals were not saved"; exit 1 }
           $kinds = @($log | Where-Object incident | ForEach-Object { $_.incident.kind })
           if ($kinds -notcontains "frozen" -or $kinds -notcontains "failedshutdown") { "Something was missed: $kinds"; exit 1 }
           if (-not ($log | Where-Object { $_.frames.lines -match 'Recording of the graphics system' })) { "No recording of the graphics system"; exit 1 }
