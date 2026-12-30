@@ -177,7 +177,7 @@ jobs:
   # A version in Cargo.toml that has no release yet gets one, made from the
   # files that just passed the tests.
   release:
-    if: github.ref_name == github.event.repository.default_branch
+    if: github.ref_name == 'main'
     needs: build
     runs-on: ubuntu-latest
     timeout-minutes: 10
