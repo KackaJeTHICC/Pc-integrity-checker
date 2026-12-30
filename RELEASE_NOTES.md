@@ -8,6 +8,10 @@ If the monitor is on, starting this version updates it.
 - After 7 seconds of a freeze it asks the card whether each output still runs, saves a snapshot of the Windows kernel, counts the card's interrupts, and asks each output for a new refresh signal. That last request can end the freeze.
 - **Delete all logs** in the settings and its size. It asks once before it deletes.
 
+## Fixed
+
+- **Copy for AI** and **Copy report for AI** never reached the clipboard. The text stayed inside the app.
+
 ## Good to know
 
 - The kernel snapshot takes a few gigabytes and can hold private data from memory. The app never sends it anywhere. The last two are kept, and only if 25 GB are free.
