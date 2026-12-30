@@ -200,14 +200,34 @@ pub fn start() -> anyhow::Result<()> {
 /// Writes what is in memory to a file and says what it shows. Recording goes on.
 pub fn save(dir: &Path, programs: &HashMap<u32, String>) -> anyhow::Result<Vec<String>> {
     std::fs::create_dir_all(dir)?;
-    let file = dir.join(format!("frames-{}.etl", Local::now().format("%Y-%m-%d-%H%M%S")));
+    // The name says it was not looked at yet, in case a shutdown comes first.
+    let file = dir.join(format!("frames-{}.part", Local::now().format("%Y-%m-%d-%H%M%S")));
     control(EVENT_TRACE_CONTROL_FLUSH, Some(&file))?;
     let mut old: Vec<PathBuf> = std::fs::read_dir(dir)?.flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "etl")).collect();
     old.sort();
     for p in old.iter().rev().skip(KEEP) {
         let _ = std::fs::remove_file(p);
     }
-    read(&file, programs)
+    finish(&file, programs)
+}
+
+fn finish(file: &Path, programs: &HashMap<u32, String>) -> anyhow::Result<Vec<String>> {
+    let lines = read(file, programs);
+    let _ = std::fs::rename(file, file.with_extension("etl"));
+    lines
+}
+
+/// Recordings the last run could not look at, with the time they were saved.
+pub fn leftovers(dir: &Path, programs: &HashMap<u32, String>) -> Vec<(DateTime<Local>, Vec<String>)> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir).into_iter().flatten().flatten().map(|f| f.path()).filter(|p| p.extension().is_some_and(|e| e == "part")).collect();
+    files.sort();
+    files
+        .into_iter()
+        .map(|f| {
+            let time = std::fs::metadata(&f).and_then(|m| m.modified()).map_or_else(|_| Local::now(), DateTime::from);
+            (time, finish(&f, programs).unwrap_or_else(|e| vec![format!("A recording was cut short by the shutdown: {e:#}")]))
+        })
+        .collect()
 }
 
 /// Name and screen field of a kind of event.

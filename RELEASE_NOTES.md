@@ -1,11 +1,17 @@
 For Windows 11 (64-bit). **Download `pc-integrity-checker.exe`, start it and allow administrator rights.** Windows warns about an unknown publisher because the file is not signed. `pcic-cli.exe` is the command line version.
 
+If the monitor is on, starting this version updates it.
+
 ## New
 
-- **Time remaining for the whole run**, live, with the time of day it should be done. It starts as a guess from your settings and hardware. Once a check runs, its real speed counts. Hard drives get slower towards the end, and that is part of the sum.
-- The app remembers how long each check took on your PC, so the guess gets better with every run. This also goes for the time shown next to **Start**.
-- **An icon** for the .exe, the window and the taskbar.
+- **You can tell that the monitor works.** It has an icon next to the clock. During a freeze you hear a sound after about 6 seconds, which means it is being recorded. Afterwards a message names the screen that held everything up. You never have to open the app during a freeze.
+- The experiment that closes programs during a freeze now tries AMD's `AMDRSSrcExt.exe` first and alone. It is still off unless you tick it.
 
-It stays a best guess. Checks that wait for Windows, such as updates and system files, can take much shorter or longer, and a game loading from a drive slows its read down.
+## Fixed
 
-If the monitor is on, starting this version updates it.
+- A stalled screen was not named if it had been quiet for a moment before the freeze.
+- A recording that a shutdown attempt cut off is now looked at when the monitor starts again.
+
+## Not proven yet
+
+The tests stop the desktop of a virtual machine on purpose. Naming a screen is built on two real recordings from one PC.

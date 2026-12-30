@@ -36,6 +36,8 @@ Each incident holds the 90 seconds before it, what the desktop was waiting for, 
 
 Windows also keeps the last minute or so of its graphics system in memory for the monitor: every picture that dwm.exe or a program hands over, and every signal of the driver and the screens. An incident writes it to a file, and the page says who stopped when. The file opens in Microsoft's Windows Performance Analyzer or GPUView.
 
+It needs nothing from you during a freeze. An icon next to the clock shows that it runs, a sound after about 6 seconds says that a freeze is being recorded, and a message afterwards names the screen that held everything up.
+
 As an experiment that is off at first, the monitor can close the programs on a list one by one during a freeze until the picture is back. That gives a lead, not proof, and closed programs lose what was not saved. **Copy for AI** copies all of it as text.
 
 ## Use

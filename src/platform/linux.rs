@@ -58,6 +58,9 @@ impl Watch {
         unreachable!("never started")
     }
     pub fn save_frames(&self, _dir: &Path) {}
+    pub fn finish_frames(&self, _dir: &Path) {}
+    pub fn sound(&self) {}
+    pub fn tell(&self, _title: &str, _text: &str) {}
     pub fn snapshot(&self, _full: bool) -> crate::monitor::Snapshot {
         Default::default()
     }

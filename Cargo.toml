@@ -1,6 +1,6 @@
 [package]
 name = "pc-integrity-checker"
-version = "0.5.2"
+version = "0.5.3"
 edition = "2024"
 description = "Deep hardware and system integrity checker for Windows PCs"
 publish = false

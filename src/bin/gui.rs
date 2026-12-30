@@ -549,7 +549,7 @@ impl App {
             if let Some(e) = &w.error {
                 ui.label(RichText::new(e).color(color(ui, Status::Fail)));
             }
-            ui.label(format!("When the picture freezes: press {} (you hear a sound), then do what you always do, such as the power button. Both get recorded.", monitor::HOTKEY));
+            ui.label(format!("Once it is on, you never have to open this app during a freeze. You hear a sound after about 6 seconds, which means it is being recorded. Then do what you always do, such as the power button. No sound? Press {}. The result shows up next to the clock afterwards.", monitor::HOTKEY));
             dim(ui, "It puts a copy of this app into the Programs folder and a task into the task scheduler. Turning it off removes both. It records program names, not what you type or see. Records stay on this PC for 30 days.");
         });
         ui.add_space(8.0);

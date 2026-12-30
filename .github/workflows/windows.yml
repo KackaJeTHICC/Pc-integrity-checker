@@ -131,7 +131,7 @@ jobs:
           if ($kinds -notcontains "frozen" -or $kinds -notcontains "failedshutdown") { "Something was missed: $kinds"; exit 1 }
           if (-not ($log | Where-Object { $_.frames.lines -match 'Recording of the graphics system' })) { "No recording of the graphics system"; exit 1 }
           if (-not ($log | Where-Object { $_.frames.lines -match 'dwm.exe, SCHEDULE_PRESENT.*(paused|stopped)' })) { "The recording does not show that dwm.exe paused"; exit 1 }
-          foreach ($want in "came back after closing notepad", "Just before: .*notepad") {
+          foreach ($want in "Played a sound", "came back after closing notepad", "Just before: .*notepad") {
             if (-not ($log | Where-Object { $_.note.text -match $want })) { "No note says: $want"; exit 1 }
           }
           exit 0
