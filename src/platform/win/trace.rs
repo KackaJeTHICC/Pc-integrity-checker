@@ -20,13 +20,15 @@ struct Session {
     file: &'static str,
     /// Of 256 KB each.
     buffers: u32,
+    /// Keep the way through the kernel with each event.
+    ways: bool,
 }
 /// 48 MB, which hold a minute or more.
-const FRAMES: Session = Session { name: w!("PC Integrity Checker frames"), file: "frames", buffers: 192 };
+const FRAMES: Session = Session { name: w!("PC Integrity Checker frames"), file: "frames", buffers: 192, ways: false };
 /// Every refresh signal and what each waiting picture waits for.
-const SIGNALS: Session = Session { name: w!("PC Integrity Checker signals"), file: "signals", buffers: 128 };
+const SIGNALS: Session = Session { name: w!("PC Integrity Checker signals"), file: "signals", buffers: 128, ways: false };
 /// Orders from Windows to the driver, with who gave them. Rare, so hours fit.
-const ORDERS: Session = Session { name: w!("PC Integrity Checker orders"), file: "orders", buffers: 64 };
+const ORDERS: Session = Session { name: w!("PC Integrity Checker orders"), file: "orders", buffers: 64, ways: true };
 const ALL: [&Session; 3] = [&FRAMES, &SIGNALS, &ORDERS];
 /// The kernel's graphics part and the program that draws the desktop.
 const KERNEL: GUID = GUID::from_u128(0x802ec45a_1e99_4b83_9920_87c98277ba9d);
@@ -232,7 +234,7 @@ fn enable(what: &Session, session: CONTROLTRACE_HANDLE, provider: &GUID) -> anyh
     let list = EVENT_FILTER_DESCRIPTOR { Ptr: filter.as_ptr() as u64, Size: (filter.len() * 2) as u32, Type: EVENT_FILTER_TYPE_EVENT_ID };
     // The rare ones also say through which drivers the order came.
     let mut filters = vec![list];
-    if what.file == ORDERS.file {
+    if what.ways {
         filters.push(EVENT_FILTER_DESCRIPTOR { Type: EVENT_FILTER_TYPE_STACKWALK, ..list });
     }
     let parameters = ENABLE_TRACE_PARAMETERS { Version: ENABLE_TRACE_PARAMETERS_VERSION_2, EnableProperty: if filters.len() > 1 { EVENT_ENABLE_PROPERTY_STACK_TRACE } else { 0 }, EnableFilterDesc: filters.as_mut_ptr(), FilterDescCount: filters.len() as u32, ..Default::default() };
@@ -483,7 +485,7 @@ fn walk(file: &Path, mut reader: Box<Reader>) -> anyhow::Result<Box<Reader>> {
 }
 
 /// Windows' own log of interrupts. Busy, so it only runs for seconds.
-const INTERRUPTS: Session = Session { name: w!("PC Integrity Checker interrupts"), file: "interrupts", buffers: 128 };
+const INTERRUPTS: Session = Session { name: w!("PC Integrity Checker interrupts"), file: "interrupts", buffers: 128, ways: false };
 const PERF_INFO: GUID = GUID::from_u128(0xce1dbfb4_137e_4da6_87b0_3f59aa102cbc);
 
 #[derive(Default)]
@@ -664,5 +666,30 @@ mod tests {
         }
         assert!(choose(&SIGNALS, &KERNEL).iter().any(|k| k.1 == "VSyncInterrupt"));
         assert!(choose(&ORDERS, &KERNEL).iter().any(|k| k.1.contains("ControlInterrupt")));
+    }
+
+    /// Needs administrator rights and a desktop, so CI asks for it by name.
+    #[test]
+    #[ignore = "records the graphics system"]
+    fn events_are_read_in_full() {
+        const TRY: Session = Session { name: w!("PC Integrity Checker test"), file: "frames", buffers: 64, ways: true };
+        let _ = control(&TRY, EVENT_TRACE_CONTROL_STOP, None);
+        begin(&TRY).unwrap();
+        let mut window = std::process::Command::new("winver").spawn().unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        let file = std::env::temp_dir().join("pcic-try.etl");
+        let saved = control(&TRY, EVENT_TRACE_CONTROL_FLUSH, Some(&file));
+        let _ = window.kill();
+        let _ = window.wait();
+        let _ = control(&TRY, EVENT_TRACE_CONTROL_STOP, None);
+        saved.unwrap();
+        let r = walk(&file, Box::new(Reader { spans: vec![(0, i64::MAX)], modules: modules(), ..Default::default() })).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let mut seen = std::collections::BTreeSet::new();
+        for row in r.rows.iter().filter(|r| seen.insert(r.name.clone())) {
+            println!("{}: {} | {}", row.name, row.fields, row.stack.join(" < "));
+        }
+        assert!(r.rows.iter().any(|r| r.fields.matches('=').count() > 3), "no fields");
+        assert!(r.rows.iter().any(|r| r.stack.iter().any(|s| s.contains("dxgkrnl.sys+"))), "no way through the kernel");
     }
 }

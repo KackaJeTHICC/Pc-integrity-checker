@@ -234,6 +234,8 @@ unsafe extern "system" fn window(hwnd: HWND, message: u32, w: WPARAM, l: LPARAM)
 
 /// Number of the message a new taskbar sends.
 static TASKBAR: AtomicU32 = AtomicU32::new(0);
+/// A freeze is being looked at.
+static EXAMINING: AtomicBool = AtomicBool::new(false);
 /// The hidden window, for the icon next to the clock.
 static HIDDEN: AtomicIsize = AtomicIsize::new(0);
 
@@ -522,11 +524,23 @@ impl Watch {
         });
     }
 
+    pub fn examining(&self) -> bool {
+        EXAMINING.load(Ordering::Relaxed)
+    }
+
     /// Looks at a freeze from all sides, after the frames are saved: do the
     /// outputs run, what is the kernel stuck in, and does a new request wake it.
     pub fn examine(&self, dir: &Path, picture: bool) {
         let dir = dir.to_path_buf();
+        EXAMINING.store(true, Ordering::Relaxed);
         std::thread::spawn(move || {
+            struct Done;
+            impl Drop for Done {
+                fn drop(&mut self) {
+                    EXAMINING.store(false, Ordering::Relaxed);
+                }
+            }
+            let _done = Done;
             let _one = lock(&SAVING);
             let say = |t: String| send(Signal::Note(Note::new(format!("{CHECKED}{t}"))));
             super::probe::outputs().into_iter().for_each(say);

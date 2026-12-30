@@ -588,7 +588,7 @@ impl App {
                 ui.label(RichText::new(e).color(color(ui, Status::Fail)));
             }
             ui.label(format!("Once it is on, you never have to open this app during a freeze. You hear a sound after about 6 seconds, which means it is being recorded. Then do what you always do, such as the power button. No sound? Press {}. The result shows up next to the clock afterwards.", monitor::HOTKEY));
-            ui.label("After 12 seconds of a freeze it also asks the card whether each output still runs, saves a snapshot of the Windows kernel, and asks each output for a new refresh signal. That last request is what games do all the time, and it may end the freeze.");
+            ui.label("After 7 seconds of a freeze it also asks the card whether each output still runs, saves a snapshot of the Windows kernel, and asks each output for a new refresh signal. That last request is what games do all the time, and it may end the freeze.");
             dim(ui, "The snapshot takes a few gigabytes and can hold private data from memory. The app never sends it anywhere. The last two are kept, and only if 25 GB are free. 'Delete all logs' in the settings removes them.");
             dim(ui, "It puts a copy of this app into the Programs folder and a task into the task scheduler. Turning it off removes both. It records program names, not what you type or see. Records stay on this PC for 30 days.");
         });
@@ -600,7 +600,7 @@ impl App {
                 (t, text)
             });
             let mut changed = ui.checkbox(&mut trial.on, RichText::new("Experiment: close programs during a freeze").strong()).changed();
-            ui.label("If the desktop stays frozen for 8 seconds, the monitor closes the programs below one by one, 4 seconds apart, until the picture is back. That can point to a program, but it proves nothing: closing one may only push Windows into recovering. The recording works without this.");
+            ui.label("If the desktop stays frozen for 8 seconds and everything is recorded, the monitor closes the programs below one by one, 4 seconds apart, until the picture is back. That can point to a program, but it proves nothing: closing one may only push Windows into recovering. The recording works without this.");
             dim(ui, "Closed programs lose what was not saved. The program in front and Windows itself are never closed.");
             ui.collapsing("Programs it may close, in this order", |ui| {
                 changed |= ui.add(egui::TextEdit::multiline(text).desired_width(f32::INFINITY)).changed();
