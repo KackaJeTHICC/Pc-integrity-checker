@@ -6,6 +6,8 @@ fn main() {
     // Only the window asks for administrator rights on start. The command line
     // version runs with whatever rights its terminal has.
     let mut r = winresource::WindowsResource::new();
+    println!("cargo:rerun-if-changed=assets/icon.ico");
+    r.set_icon("assets/icon.ico");
     r.set("ProductName", "PC Integrity Checker");
     r.set("FileDescription", "PC Integrity Checker");
     r.set_manifest(

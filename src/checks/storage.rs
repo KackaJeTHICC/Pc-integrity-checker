@@ -4,6 +4,7 @@
 //! files in free space and deletes them again.
 
 use crate::engine::{Check, Ctx, DriveMap, Tile};
+use crate::eta;
 use crate::history::{self, History};
 use crate::model::*;
 use crate::platform::{self, DirectFile, Drive, LockedMem, smart, smart::Health};
@@ -391,7 +392,15 @@ fn read_all(ctx: &Ctx, drives: &[Drive], percent: u32) -> Vec<Outcome> {
     ctx.set_drives(state);
     // The run takes as long as the slowest drive, so that one sets the bar.
     let parts = Mutex::new(vec![(0f64, "starting".to_string()); drives.len()]);
-    let report = |n: usize, part: f64, text: String| {
+    let lefts = Mutex::new(vec![None; drives.len()]);
+    let report = |n: usize, part: f64, text: String, left: Option<f64>| {
+        {
+            let mut l = lefts.lock().unwrap_or_else(|e| e.into_inner());
+            l[n] = left;
+            // Not known before every drive has shown its speed.
+            let all: Option<Vec<f64>> = l.iter().copied().collect();
+            ctx.set_left(all.map(|a| a.into_iter().fold(0.0, f64::max)));
+        }
         let mut p = parts.lock().unwrap_or_else(|e| e.into_inner());
         ctx.set_map_title(n, format!("{}: {text}", drives[n].label()));
         p[n] = (part, text);
@@ -404,7 +413,7 @@ fn read_all(ctx: &Ctx, drives: &[Drive], percent: u32) -> Vec<Outcome> {
     // Drives don't slow each other down, so read them all at the same time.
     let mut all: Vec<Outcome> = std::thread::scope(|s| {
         let report = &report;
-        let jobs: Vec<_> = drives.iter().enumerate().map(|(n, d)| s.spawn(move || read_drive(ctx, n, d, percent, &|part, text| report(n, part, text)))).collect();
+        let jobs: Vec<_> = drives.iter().enumerate().map(|(n, d)| s.spawn(move || read_drive(ctx, n, d, percent, &|part, text, left| report(n, part, text, left)))).collect();
         jobs.into_iter()
             .zip(drives)
             .map(|(j, d)| {
@@ -436,7 +445,7 @@ fn judge_before(p: &DriveProgress, out: &mut Outcome) {
 }
 
 /// Reads one drive from start to end and judges what came back.
-fn read_drive(ctx: &Ctx, map: usize, d: &Drive, percent: u32, report: &(dyn Fn(f64, String) + Sync)) -> Outcome {
+fn read_drive(ctx: &Ctx, map: usize, d: &Drive, percent: u32, report: &(dyn Fn(f64, String, Option<f64>) + Sync)) -> Outcome {
     let mut out = Outcome::default();
     let name = d.label();
     let health = platform::smart(d);
@@ -449,7 +458,7 @@ fn read_drive(ctx: &Ctx, map: usize, d: &Drive, percent: u32, report: &(dyn Fn(f
             "Back up this drive now and replace it.",
         );
         judge_before(&earlier, &mut out);
-        report(1.0, "left alone".into());
+        report(1.0, "left alone".into(), Some(0.0));
         return out;
     }
     let source = match DirectFile::open_drive(&d.path) {
@@ -457,7 +466,7 @@ fn read_drive(ctx: &Ctx, map: usize, d: &Drive, percent: u32, report: &(dyn Fn(f
         Err(e) => {
             judge_before(&earlier, &mut out);
             out.add(Status::Unknown, format!("Could not open {name}"), e.to_string());
-            report(1.0, "could not be opened".into());
+            report(1.0, "could not be opened".into(), Some(0.0));
             return out;
         }
     };
@@ -470,6 +479,7 @@ fn read_drive(ctx: &Ctx, map: usize, d: &Drive, percent: u32, report: &(dyn Fn(f
     ctx.set_drive(map, |p| p.health = before.clone());
     let (first, spent) = (earlier.surface.read, earlier.surface.seconds);
     let begin = Instant::now();
+    let pace = Mutex::new(eta::Reading::new(d.rotational, (first as f64 / goal as f64).min(1.0)));
     let done = AtomicBool::new(false);
     let (s, hottest) = std::thread::scope(|t| {
         let heat = t.spawn(|| {
@@ -502,7 +512,9 @@ fn read_drive(ctx: &Ctx, map: usize, d: &Drive, percent: u32, report: &(dyn Fn(f
                 store(s);
             }
             // The end is only reached after the slow spots were read again.
-            report(part.min(0.999), format!("{:.1}%, {}/s, {} left", part * 100.0, bytes(rate as u64), duration(goal.saturating_sub(s.read) as f64 / rate.max(1.0))));
+            let left = pace.lock().unwrap_or_else(|e| e.into_inner()).left(begin.elapsed().as_secs_f64(), part);
+            let time = left.map_or(String::new(), |l| format!(", {} left", eta::roughly(l)));
+            report(part.min(0.999), format!("{:.1}%, {}/s{time}", part * 100.0, bytes(rate as u64)), left);
         });
         store(&s);
         done.store(true, Ordering::Relaxed);
@@ -510,7 +522,7 @@ fn read_drive(ctx: &Ctx, map: usize, d: &Drive, percent: u32, report: &(dyn Fn(f
     });
     let spent = spent + begin.elapsed().as_secs_f64();
     if !ctx.cancelled() {
-        report(1.0, format!("finished in {}", duration(spent)));
+        report(1.0, format!("finished in {}", duration(spent)), Some(0.0));
     }
     out.coverage = Some(format!("{}: {} of {}", d.model, bytes(s.read.min(d.size)), bytes(d.size)));
     describe(&name, d, &s, &mut out);

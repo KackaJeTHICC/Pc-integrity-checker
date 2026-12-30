@@ -3,10 +3,11 @@
 
 use eframe::egui::{self, Align, Button, Color32, CornerRadius, Frame, Key, Layout, Margin, ProgressBar, RichText, Sense, Stroke, Ui, vec2};
 use pcic::engine::{Check, Places, Run, Tile};
+use pcic::eta::{Machine, Times};
 use pcic::model::*;
 use pcic::platform::{self, Drive};
 use pcic::resume::{self, Unfinished};
-use pcic::{ai, checks, journal, monitor, report, util};
+use pcic::{ai, checks, eta, journal, monitor, report, util};
 use std::collections::{BTreeSet, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -28,6 +29,7 @@ fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("PC Integrity Checker")
+            .with_icon(egui::IconData { rgba: include_bytes!("../../assets/icon-64.rgba").to_vec(), width: 64, height: 64 })
             .with_inner_size([1080.0, 760.0])
             .with_min_inner_size([760.0, 520.0]),
         ..Default::default()
@@ -50,6 +52,8 @@ struct App {
     chosen: HashSet<&'static str>,
     opts: Options,
     drives: Vec<Drive>,
+    /// For guessing how long a run takes.
+    machine: Machine,
     admin: bool,
     run: Option<Run>,
     report: Option<RunReport>,
@@ -106,6 +110,10 @@ impl Watching {
             (self.installed, self.alive, self.history) = r;
         }
     }
+}
+
+fn sentence(text: &str) -> String {
+    text[..1].to_uppercase() + &text[1..]
 }
 
 fn color(ui: &Ui, s: Status) -> Color32 {
@@ -191,6 +199,7 @@ impl App {
             checks,
             opts: Options::quick(),
             drives: platform::drives(),
+            machine: Machine::read(Times::load(&eta::path())),
             admin: platform::is_admin(),
             run: None,
             report: report::latest(),
@@ -285,38 +294,7 @@ impl App {
 
     /// A rough guess in seconds, for the start button.
     fn estimate(&self) -> f64 {
-        let o = &self.opts;
-        let on = |id: &str| self.chosen.contains(id);
-        let mut t = self.chosen.len() as f64 * 4.0;
-        let cores = platform::cpus().iter().map(|c| c.core).collect::<HashSet<_>>().len() as f64;
-        t += if on("cpu-load") { o.cpu_seconds as f64 } else { 0.0 };
-        t += if on("cpu-cores") { o.cpu_core_seconds as f64 * cores } else { 0.0 };
-        t += if on("gpu-load") { o.gpu_seconds as f64 } else { 0.0 };
-        t += if on("gpu-memory") { o.gpu_seconds as f64 } else { 0.0 };
-        t += if on("combined-load") { o.combined_seconds as f64 } else { 0.0 };
-        t += if on("system-files") { 600.0 } else { 0.0 };
-        t += ["updates", "drivers", "volumes"].iter().filter(|c| on(c)).count() as f64 * 60.0;
-        if on("ram-test") {
-            let size = platform::memory().available as f64 * o.ram_percent as f64 / 100.0;
-            t += o.ram_passes as f64 * (size * 30.0 / 12e9 + o.ram_fade_seconds as f64 * 2.0);
-        }
-        let mut longest = 0f64;
-        for d in self.drives.iter().filter(|d| !o.skip_drives.contains(&d.path)) {
-            let rate = match (d.bus.as_str(), d.rotational) {
-                ("NVMe", _) => 2.5e9,
-                (_, true) => 1.5e8,
-                ("USB", _) => 1.5e8,
-                _ => 4.5e8,
-            };
-            if on("drive-surface") {
-                // All drives are read at the same time, so the slowest one counts.
-                longest = longest.max(d.size as f64 * o.surface_percent as f64 / 100.0 / rate);
-            }
-            if on("drive-write") {
-                t += (o.write_test_gb << 30) as f64 * 2.5 / rate;
-            }
-        }
-        t + longest
+        self.chosen.iter().map(|id| self.machine.expect(id, &self.opts)).sum()
     }
 
     fn check_page(&mut self, ui: &mut Ui) {
@@ -355,7 +333,7 @@ impl App {
             if primary(ui, "Start", !self.blocked && !self.chosen.is_empty()) {
                 self.start();
             }
-            dim(ui, format!("Roughly {}. Save your work and close other programs first, because an unstable PC may crash.", util::duration(self.estimate())));
+            dim(ui, format!("Takes {}. Save your work and close other programs first, because an unstable PC may crash.", eta::roughly(self.estimate())));
         });
         ui.add_space(12.0);
 
@@ -463,7 +441,14 @@ impl App {
                 }
             });
         });
-        dim(ui, format!("Check {} of {count}", live.index + 1));
+        ui.horizontal(|ui| {
+            dim(ui, format!("Check {} of {count}", live.index + 1));
+            if let Some(left) = live.left().filter(|_| !stopping) {
+                let end = chrono::Local::now() + chrono::Duration::seconds(left as i64);
+                let day = if end.date_naive() == chrono::Local::now().date_naive() { "" } else { "%A " };
+                ui.label(RichText::new(format!("{} left for the whole run, done around {}", sentence(&eta::roughly(left)), end.format(&format!("{day}%H:%M")))).strong());
+            }
+        });
         ui.add(ProgressBar::new(live.fraction).desired_height(14.0).text(format!("{:.0}%", live.fraction * 100.0)));
         // The drive maps carry their own text.
         if live.maps.is_empty() {
@@ -873,7 +858,10 @@ impl eframe::App for App {
             if let Some(mut run) = self.run.take() {
                 self.notice = run.ctx.live().save_error.map(|e| format!("Could not keep a copy of the report: {e}"));
                 match run.take_report() {
-                    Some(r) => self.report = Some(r),
+                    Some(r) => {
+                        self.report = Some(r);
+                        self.machine = Machine::read(Times::load(&eta::path()));
+                    }
                     None => self.notice = Some("The run ended without a report. Please start it again.".into()),
                 }
             }

@@ -8,6 +8,7 @@
 pub mod ai;
 pub mod checks;
 pub mod engine;
+pub mod eta;
 pub mod frames;
 pub mod history;
 pub mod journal;
