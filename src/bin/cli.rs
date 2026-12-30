@@ -2,7 +2,7 @@
 
 use pcic::model::{Options, Status};
 use pcic::engine::{Places, Run};
-use pcic::{ai, checks, journal, report, resume, util};
+use pcic::{ai, checks, eta, journal, report, resume, util};
 use std::process::ExitCode;
 use std::time::Duration;
 
@@ -137,7 +137,8 @@ fn run() -> anyhow::Result<ExitCode> {
         }
         let now = format!("{} {:.0}%", live.names.get(live.index).cloned().unwrap_or_default(), (live.fraction * 10.0).floor() * 10.0);
         if now != last {
-            eprintln!("... {now} {}", live.message);
+            let left = live.left().map_or(String::new(), |l| format!(" [{} left in all]", eta::roughly(l)));
+            eprintln!("... {now}{left} {}", live.message);
             last = now;
         }
         std::thread::sleep(Duration::from_millis(200));

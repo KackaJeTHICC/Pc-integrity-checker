@@ -43,7 +43,7 @@ pub struct Cpu {
 }
 
 /// A physical drive.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Drive {
     pub path: String,
     pub model: String,

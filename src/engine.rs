@@ -1,6 +1,7 @@
 //! Runs checks one after another on a worker thread.
 
 use crate::checks::storage::DriveProgress;
+use crate::eta::{self, Machine, Times};
 use crate::journal::{Journal, Running};
 use crate::model::*;
 use crate::platform;
@@ -48,6 +49,12 @@ pub struct DriveMap {
 #[derive(Clone, Default)]
 pub struct Live {
     pub names: Vec<String>,
+    ids: Vec<String>,
+    /// Seconds each check should take. Empty until the hardware is known.
+    expected: Vec<f64>,
+    began: Option<Instant>,
+    /// Seconds left by the running check's own count, and when it said so.
+    own: Option<(f64, Instant)>,
     pub index: usize,
     pub fraction: f32,
     pub message: String,
@@ -58,6 +65,18 @@ pub struct Live {
     pub done: bool,
     /// Set when the finished report could not be stored.
     pub save_error: Option<String>,
+}
+
+impl Live {
+    /// Best guess of the seconds until the whole run is done.
+    pub fn left(&self) -> Option<f64> {
+        if self.done || self.expected.len() != self.ids.len() {
+            return None;
+        }
+        let own = self.own.map(|(left, at)| (left - at.elapsed().as_secs_f64()).max(1.0));
+        let now = eta::current(self.ids.get(self.index)?, self.expected[self.index], self.fraction as f64, self.began?.elapsed().as_secs_f64(), own);
+        Some(now + self.expected[self.index + 1..].iter().sum::<f64>())
+    }
 }
 
 #[derive(Clone)]
@@ -95,6 +114,11 @@ impl Ctx {
         let mut live = lock(&self.live);
         live.fraction = fraction.clamp(0.0, 1.0) as f32;
         live.message = message.into();
+    }
+
+    /// For checks that can tell better than their progress how long they need.
+    pub fn set_left(&self, seconds: Option<f64>) {
+        lock(&self.live).own = seconds.map(|s| (s, Instant::now()));
     }
 
     pub fn log(&self, line: impl Into<String>) {
@@ -164,11 +188,13 @@ pub struct Places {
     pub archive: Option<PathBuf>,
     /// Folder for runs that can go on later.
     pub unfinished: Option<PathBuf>,
+    /// How long the checks took before, for guessing the time left.
+    pub times: Option<PathBuf>,
 }
 
 impl Places {
     pub fn standard() -> Self {
-        Places { journal: Some(crate::journal::path()), archive: Some(crate::report::archive_dir()), unfinished: Some(resume::dir()) }
+        Places { journal: Some(crate::journal::path()), archive: Some(crate::report::archive_dir()), unfinished: Some(resume::dir()), times: Some(eta::path()) }
     }
 }
 
@@ -194,8 +220,10 @@ impl Run {
             if let Some(u) = &from {
                 live.names = vec![String::new(); u.plan.total.saturating_sub(checks.len())];
                 live.index = live.names.len();
+                live.ids = live.names.clone();
                 live.results = u.report.results.clone();
             }
+            live.ids.extend(checks.iter().map(|c| c.id().to_string()));
             live.names.extend(checks.iter().map(|c| c.name().to_string()));
         }
         let worker = ctx.clone();
@@ -236,6 +264,14 @@ fn run_all(checks: &[Arc<dyn Check>], ctx: &Ctx, places: Places, from: Option<Un
         ctx.set_drives(u.drives);
     }
     let before = plan.total - checks.len();
+    let mut machine = Machine::read(places.times.as_deref().map(Times::load).unwrap_or_default());
+    // Of drives from an earlier run only the rest gets read.
+    let rest = 1.0 - ctx.drives().iter().map(DriveProgress::part).reduce(f64::min).unwrap_or(0.0);
+    {
+        let mut live = lock(&ctx.live);
+        live.expected = vec![0.0; live.names.len() - checks.len()];
+        live.expected.extend(checks.iter().map(|c| machine.expect(c.id(), &ctx.opts) * if c.id() == "drive-surface" { rest } else { 1.0 }));
+    }
     let mut kept = None;
     for (index, check) in checks.iter().enumerate() {
         plan.left = ids(&checks[index..]);
@@ -247,6 +283,8 @@ fn run_all(checks: &[Arc<dyn Check>], ctx: &Ctx, places: Places, from: Option<Un
             live.index = before + index;
             live.fraction = 0.0;
             live.message = "Starting".into();
+            live.began = Some(Instant::now());
+            live.own = None;
             live.maps.clear();
         }
         ctx.log(check.name());
@@ -259,6 +297,12 @@ fn run_all(checks: &[Arc<dyn Check>], ctx: &Ctx, places: Places, from: Option<Un
             // Not done, so it stays on the list of what is left.
             kept = Some(result);
             break;
+        }
+        // A check that gave no answer says nothing about the time it needs.
+        let whole = rest == 1.0 || check.id() != "drive-surface";
+        if let Some(path) = places.times.as_ref().filter(|_| whole && result.status != Status::Skipped && result.status != Status::Unknown) {
+            machine.times.learn(check.id(), machine.guess(check.id(), &ctx.opts), result.seconds);
+            let _ = machine.times.save(path);
         }
         report.results.push(result);
         plan.left = ids(&checks[index + 1..]);
@@ -438,6 +482,46 @@ mod tests {
     }
 
     #[test]
+    fn the_time_left_is_known_during_a_run_and_learned_from_it() {
+        let path = std::env::temp_dir().join(format!("pcic-t-{}.json", std::process::id()));
+        let check = || -> Arc<dyn Check> {
+            Arc::new(Fake("cpu-load", |c, o| {
+                c.progress(0.5, "half");
+                c.sleep(Duration::from_millis(400));
+                o.add(Status::Pass, "fine", "");
+                Ok(())
+            }))
+        };
+        let last: Arc<dyn Check> = Arc::new(Fake("system-files", |c, _| {
+            c.set_left(Some(1000.0));
+            c.sleep(Duration::from_secs(30));
+            Ok(())
+        }));
+        let mut run = Run::start(vec![check(), last], Options::quick(), Places { times: Some(path.clone()), ..Places::default() });
+        let wait = |index: usize, more: fn(&Live) -> bool| {
+            let begin = Instant::now();
+            loop {
+                let live = run.ctx.live();
+                if live.index == index && live.left().is_some() && more(&live) {
+                    return live.left().unwrap();
+                }
+                assert!(begin.elapsed() < Duration::from_secs(20), "no time left known");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        assert!(wait(0, |_| true) > 600.0, "the later check counts too");
+        let left = wait(1, |l| l.own.is_some());
+        assert!((990.0..=1000.0).contains(&left), "{left}");
+        run.ctx.cancel();
+        run.take_report();
+        assert!(run.ctx.live().left().is_none());
+        let machine = Machine { times: Times::load(&path), ..Machine::default() };
+        assert!(machine.expect("cpu-load", &Options::quick()) < 10.0, "it was much faster than guessed");
+        assert_eq!(machine.expect("system-files", &Options::quick()), 602.0, "a stopped check teaches nothing");
+        std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
     fn cancel_stops_the_run_and_the_journal_is_cleaned_up() {
         let path = std::env::temp_dir().join(format!("pcic-e-{}.json", std::process::id()));
         let archive = path.with_extension("reports");
@@ -448,7 +532,7 @@ mod tests {
             })),
             Arc::new(Fake("never", |_, _| panic!("must not run"))),
         ];
-        let mut run = Run::start(checks, Options::quick(), Places { journal: Some(path.clone()), archive: Some(archive.clone()), unfinished: None });
+        let mut run = Run::start(checks, Options::quick(), Places { journal: Some(path.clone()), archive: Some(archive.clone()), ..Places::default() });
         let begin = Instant::now();
         while !path.exists() && begin.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(5));

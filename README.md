@@ -19,6 +19,8 @@ Tests a PC for real instead of asking its parts how they feel. Windows 11 first;
 
 If the PC crashes during a test, the next start says which test it died in. A normal restart, such as one by Windows Update, is not counted as a crash.
 
+While a run goes on, the app shows about how long the whole run still takes. It learns from earlier runs on the same PC, in `times.json` next to the reports folder.
+
 A run that was stopped, closed or cut short can go on later. Finished checks are kept, the drive read goes on at the spot it had reached, and a check that was only half done starts again. After a crash you can also leave out the check that caused it.
 
 ## Monitor
@@ -76,6 +78,7 @@ The programs end up in `target/release`. GitHub builds and tests every push on W
 - `src/checks`: tests that work on any system
 - `src/platform/win`, `src/platform/linux.rs`: everything specific to one system
 - `src/engine.rs`, `src/journal.rs`, `src/resume.rs`: running checks, surviving crashes and going on later
+- `src/eta.rs`: how long a run takes
 - `src/frames.rs`, `src/platform/win/trace.rs`: recording of the graphics system
 - `src/monitor.rs`, `src/platform/win/watch.rs`: background monitoring
 - `src/report.rs`, `src/ai.rs`: reports for people and for AI assistants
